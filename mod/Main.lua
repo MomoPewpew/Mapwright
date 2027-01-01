@@ -11,7 +11,7 @@ local mod = dmhub.GetModLoading()
 --------------------------------------------------------------------------------
 
 local BRIDGE_URL = "http://127.0.0.1:47800"
-local VERSION = "0.4.1"
+local VERSION = "0.5.0"
 
 local function Log(msg)
 	print("[Mapwright] " .. tostring(msg))
@@ -111,6 +111,13 @@ local function KeywordsText(kw)
 	return table.concat(parts, " ")
 end
 
+-- Rendered size in tiles ({w, h}, before rotation, after scale), or nil while the art is loading.
+local function AreaSize(o)
+	local a = SafeGet(function() return o.area end)
+	if a == nil then return nil end
+	return { w = a.x2 - a.x1, h = a.y2 - a.y1 }
+end
+
 local function ObjectInfo(o)
 	return {
 		id = o.id,
@@ -122,6 +129,7 @@ local function ObjectInfo(o)
 		scale = SafeGet(function() return o.scale end),
 		zorder = SafeGet(function() return o.zorder end),
 		locked = SafeGet(function() return o.locked end),
+		size = AreaSize(o),
 	}
 end
 
@@ -435,6 +443,51 @@ Handlers.delete_objects = function(args, reply)
 		end
 	end
 	reply(true, out)
+end
+
+-- Measure library objects: spawn each locally (never uploaded), wait until its art has loaded and
+-- its spawn grow-in animation has settled (`area` stops changing), read the size at the asset's
+-- default spawn scale, destroy it.
+Handlers.measure_objects = function(args, reply)
+	local f = ResolveFloor(args)
+	local pending, out = {}, {}
+	for _, id in ipairs(args.ids or {}) do
+		local o = f:SpawnObjectLocal(id, { posx = args.x or 0, posy = args.y or 0 })
+		if o == nil then
+			out[id] = { error = "spawn failed" }
+		else
+			pending[#pending + 1] = { id = id, obj = o, scale = SafeGet(function() return o.scale end) }
+		end
+	end
+	local start = dmhub.Time()
+	local timeout = args.timeout or 8
+	local function settled()
+		local now = dmhub.Time()
+		if now - start > timeout then return true end
+		local all = true
+		for _, p in ipairs(pending) do
+			local sz = AreaSize(p.obj)
+			if sz == nil then
+				all = false
+			elseif p.last == nil or math.abs(sz.w - p.last.w) > 0.001 or math.abs(sz.h - p.last.h) > 0.001 then
+				p.last, p.since = sz, now
+				all = false
+			elseif now - p.since < 0.4 then
+				all = false
+			end
+		end
+		return all
+	end
+	dmhub.ScheduleWhen(settled, function()
+		for _, p in ipairs(pending) do
+			local sz = AreaSize(p.obj)
+			local stable = p.since ~= nil and dmhub.Time() - p.since >= 0.4
+			if sz and stable then sz.defaultScale = p.scale end
+			out[p.id] = (sz and stable) and sz or { error = "art did not load or settle in time" }
+			pcall(function() p.obj:Destroy() end)
+		end
+		reply(true, out)
+	end)
 end
 
 Handlers.frame_view = function(args, reply)

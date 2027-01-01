@@ -56,7 +56,7 @@ on both sides).
 | Lighting | `set_lighting` (time of day, ambient light, indoor/outdoor colours, underground illumination) |
 | Zones | `list_zone_types`, `add_zone`, `list_zones`, `remove_zone`, `check_tiles` (difficult terrain, water, concealment...) |
 | Terrain | `set_elevation`, `sample_altitude`, `fill_terrain` |
-| Props | `place_objects`, `list_map_objects`, `update_objects`, `delete_objects`, `undo_placement` |
+| Props | `furnish_room` (props by rule: along walls, corners, centre, grid, scatter; doorways kept clear), `place_objects`, `measure_objects`, `list_map_objects`, `update_objects`, `delete_objects` (by id, area or name), `undo_placement` |
 | Asset library | `get_asset`, `update_asset`, `duplicate_asset`, `create_asset` (from an image), `delete_asset`, `list_object_folders`, `create_object_folder` |
 | Seeing | `screenshot`, `frame_view` |
 | Other | `undo`, `redo`, `run_lua` (escape hatch), `lua_docs` |
@@ -94,7 +94,14 @@ walls on the grid. (Codex itself puts tile centres on integers; the server conve
 - Placed props need a moment to load before a map render includes them (the mod waits 0.75 s).
 - Engine undo covers geometry and elevation, not object placement. Remove props with
   `delete_objects`. Undo also has to wait ~0.3 s after an edit, or it hits the previous entry.
-- Prop art sits ~0.5 tile north of its x,y, and higher on raised ground.
+- Props are centred on their x,y (drawn higher on raised ground). Rotation is counter-clockwise;
+  most furniture art has its back to the north, wall-mounted torches to the west.
+- `LuaObjectInstance.area` is a prop's rendered bounds (unrotated). Names like `_2x1` are often
+  wrong, so `measure_objects` spawns a local, never-uploaded copy and reads it, with two catches:
+  a spawn whose art wasn't cached yet never gets an area (measure twice), and spawns grow in over
+  about a second (wait for the area to settle).
+- Tool errors: the MCP SDK only shows the message of a `ToolError`; anything else becomes
+  "Error executing tool X". Mapwright wraps every tool so Codex's Lua errors reach the agent.
 - `MapFloorLua`'s id field is `floorid`.
 - Asset editing: `ObjectNodeLua:Duplicate()` returns no id, so Mapwright copies objects with
   `assets:UploadNewObject` instead. An object's scale lives in its CORE component. Walls are
@@ -107,9 +114,10 @@ walls on the grid. (Codex itself puts tile centres on integers; the server conve
 - [x] **Asset editing**: create (from an image file), duplicate, edit and delete library assets:
       objects (including components such as Light), walls and floor/terrain tilesheets.
 - [x] A dungeon from a room list with corridor routing (`build_dungeon`).
-- [ ] Furnishing helpers: props along walls, tables with chairs, scatter within a room.
+- [x] Furnishing helpers: props along walls, in corners, centred, grids, scatter (`furnish_room`).
+- [ ] Furnishing groups: a table with chairs around it, beds with chests, as one unit.
 - [x] Lighting and time of day (`set_lighting`).
-- [ ] Place light sources by intent ("light this room").
+- [ ] Place light sources by intent ("light this room"); for now `furnish_room` with light props.
 - [x] Draw Steel markup zones: difficult terrain, water, concealment.
 - [x] Create, rename and delete floors.
 - [ ] Roofs and ceilings, stairs and links between floors.

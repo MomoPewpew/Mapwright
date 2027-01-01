@@ -9,6 +9,7 @@ Coordinates are map tiles: x grows east, y grows NORTH (up on screen).
 """
 from __future__ import annotations
 
+import functools
 import io
 import math
 import json
@@ -26,6 +27,7 @@ from urllib.parse import parse_qs, urlparse
 
 from PIL import Image as PILImage, ImageDraw, ImageFont
 from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 # --------------------------------------------------------------------------
 # Config
@@ -355,11 +357,15 @@ Workflow:
    visible walls for art; 'invisible' walls are rules-only barriers; 'door'
    walls are openable), 'objects' (props; components such as Light are listed),
    'terrain' (ground fills).
-3. Build with build_room / paint_floor / draw_walls / add_door / erase /
-   set_elevation / place_objects. Each drawing call is one undo step (undo);
-   props are removed with undo_placement or delete_objects instead. Prop art is anchored near
-   its base and drawn higher on raised ground, so it can appear ~0.5-1 tile
-   north of its x,y: check placement with a screenshot.
+3. Build with build_dungeon (several rooms plus corridors at once) or
+   build_room / paint_floor / draw_walls / add_door / erase / set_elevation.
+   Each drawing call is one undo step (undo).
+   Furnish with furnish_room (props along walls, in corners, centred, in a
+   grid or scattered, kept out of doorways) or place_objects. Props are centred
+   on their x,y (drawn higher on raised ground); measure_objects gives their
+   real size, since names like '_2x1' are often wrong. Rotation is
+   counter-clockwise. Props are removed with undo_placement or delete_objects,
+   not undo.
 4. Check your work with screenshot: mode='map' renders the map itself (lit, no
    UI, no tokens) cropped to a region, with grid=True overlaying tile
    coordinates (x labels in yellow along the top, y labels in cyan on the
@@ -375,6 +381,26 @@ run_lua is an escape hatch; lua_docs searches the engine's Lua API docs.
 """
 
 mcp = MCPServer("mapwright", instructions=INSTRUCTIONS)
+_register_tool = mcp.tool
+
+
+def _tool(**kwargs):
+    """mcp.tool, but errors reach the agent: the SDK shows only 'Error executing tool X' for anything
+    that is not a ToolError, which hides Codex's Lua errors and our own validation messages."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*a, **kw):
+            try:
+                return fn(*a, **kw)
+            except ToolError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - surfaced to the agent as the tool's error
+                raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+        return _register_tool(**kwargs)(wrapper)
+    return deco
+
+
+mcp.tool = _tool  # type: ignore[method-assign]
 
 Point = list[float]
 
@@ -612,7 +638,7 @@ def fill_terrain(terrain_id: str | None) -> str:
 
 @mcp.tool(structured_output=False)
 def place_objects(objects: list[dict], floor_id: str | None = None) -> str:
-    """Place props. objects: list of {"asset_id": str, "x": float, "y": float, "rotation"?: degrees,
+    """Place props. objects: list of {"asset_id": str, "x": float, "y": float, "rotation"?: degrees (counter-clockwise),
     "scale"?: float, "zorder"?: int}. x,y is where the prop's pivot goes: use a tile centre such as
     (3.5, 2.5) for a 1x1 prop. Returns the new instance ids."""
     specs = [{
@@ -658,8 +684,22 @@ def update_objects(objects: list[dict], floor_id: str | None = None) -> str:
 
 
 @mcp.tool(structured_output=False)
-def delete_objects(ids: list[str], floor_id: str | None = None) -> str:
-    """Delete placed objects by instance id."""
+def delete_objects(
+    ids: list[str] | None = None,
+    x1: float | None = None, y1: float | None = None, x2: float | None = None, y2: float | None = None,
+    query: str | None = None,
+    floor_id: str | None = None,
+) -> str:
+    """Delete placed objects: by instance id, or every object whose pivot lies in a rectangle and/or
+    whose name matches query (at least one of ids, rectangle, query)."""
+    ids = list(ids or [])
+    if None not in (x1, y1, x2, y2) or query:
+        found = json.loads(list_map_objects(x1, y1, x2, y2, query=query, limit=10000, floor_id=floor_id))
+        ids += [o["id"] for o in found.get("items", [])]
+    elif not ids:
+        raise ValueError("give ids, a rectangle (x1, y1, x2, y2) or a query")
+    if not ids:
+        return dumps({"deleted": 0})
     return dumps(BRIDGE.call("delete_objects", {"ids": ids, "floorid": floor_id}))
 
 
@@ -889,6 +929,249 @@ def undo_placement(batches: int = 1) -> str:
 # ---------------------------------------------------------------- generation
 def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
+
+
+# Rotation (degrees, counter-clockwise in Codex) that puts the back of a prop drawn with its back to
+# the north (chairs, shelves: the usual top-down convention) against the given wall.
+WALL_ROTATION = {"north": 0, "west": 90, "south": 180, "east": 270}
+
+
+def _door_tiles(x1: int, y1: int, x2: int, y2: int, doors: list[dict], depth: int) -> set:
+    """Tiles inside the room in front of each door, `depth` tiles deep."""
+    out = set()
+    for d in doors:
+        side = d.get("side", "south")
+        width = int(d.get("width", 2))
+        length = (x2 - x1) if side in ("north", "south") else (y2 - y1)
+        off = int(math.floor(float(d.get("offset", (length - width) / 2))))
+        for i in range(off - 1, off + width + 1):  # one tile of margin either side
+            for k in range(depth):
+                if side == "south":
+                    out.add((x1 + i, y1 + k))
+                elif side == "north":
+                    out.add((x1 + i, y2 - 1 - k))
+                elif side == "west":
+                    out.add((x1 + k, y1 + i))
+                else:
+                    out.add((x2 - 1 - k, y1 + i))
+    return out
+
+
+def _spread_order(cands: list, count: int | None) -> list:
+    """Evenly spaced picks first (so `count` items spread out), then the rest as fallbacks."""
+    if count is None or count >= len(cands):
+        return list(cands)
+    step = len(cands) / count
+    picks = [int(step * i + step / 2) for i in range(count)]
+    return [cands[i] for i in picks] + [c for i, c in enumerate(cands) if i not in set(picks)]
+
+
+def _footprint_of(size: float) -> int:
+    return max(1, math.ceil(size - 0.2))
+
+
+def plan_furnishing(x1: int, y1: int, x2: int, y2: int, items: list[dict], doors: list[dict] | None = None,
+                    keep_clear: list[list[int]] | None = None, seed: int | None = None) -> dict:
+    """Pure planner behind furnish_room: returns {"objects": [...], "skipped": [...]}.
+    Each item may carry "size": [w, h], the prop's real size in tiles (unrotated, scaled), which
+    sets the default footprint and lets wall props sit flush against the wall."""
+    import random
+    rng = random.Random(seed)
+    x1, x2 = sorted((int(x1), int(x2)))
+    y1, y2 = sorted((int(y1), int(y2)))
+    used = _door_tiles(x1, y1, x2, y2, doors or [], 2)
+    used |= {(int(t[0]), int(t[1])) for t in keep_clear or []}
+    objects, skipped = [], []
+    corner_side = {"nw": "north", "ne": "north", "se": "south", "sw": "south"}
+    for n, it in enumerate(items):
+        place = it.get("placement", "along_walls")
+        count = it.get("count")
+        count = int(count) if count is not None else None
+        inset = int(it.get("inset", 0))
+        sides = it.get("sides") or ["north", "east", "south", "west"]
+        spacing = max(1, int(it.get("spacing", 1)))
+        size = it.get("size")
+        foot = it.get("footprint") or ([_footprint_of(size[0]), _footprint_of(size[1])] if size else [1, 1])
+        fw0, fh0 = max(1, int(foot[0])), max(1, int(foot[1]))
+
+        def rotation_for(side):
+            rot = it.get("rotation", "face_in" if side else 0)
+            if rot == "face_in":
+                rot = WALL_ROTATION[side] if side else 0
+            elif rot == "face_out":
+                rot = (WALL_ROTATION[side] + 180) % 360 if side else 0
+            elif rot == "random":
+                rot = rng.choice([0, 90, 180, 270])
+            return (float(rot) + float(it.get("rotation_offset", 0))) % 360
+
+        def dims(rot):
+            quarter = round(rot / 90) % 2 == 1
+            return (fh0, fw0) if quarter else (fw0, fh0)
+
+        cands: list[tuple] = []  # (tx, ty, w, h, rotation, wall side or None)
+        if place == "along_walls":
+            for side in sides:
+                rot = rotation_for(side)
+                w, h = dims(rot)
+                if side in ("north", "south"):
+                    ty = y2 - h - inset if side == "north" else y1 + inset
+                    xs = range(x1 + 1 + inset, x2 - 1 - inset - w + 1, spacing)
+                    cands += [(x, ty, w, h, rot, side) for x in xs]
+                else:
+                    tx = x1 + inset if side == "west" else x2 - w - inset
+                    ys = range(y1 + 1 + inset, y2 - 1 - inset - h + 1, spacing)
+                    cands += [(tx, y, w, h, rot, side) for y in ys]
+        elif place == "corners":
+            for c in it.get("corners") or ["nw", "ne", "se", "sw"]:
+                rot = rotation_for(corner_side[c])
+                w, h = dims(rot)
+                tx = x1 + inset if c in ("nw", "sw") else x2 - w - inset
+                ty = y2 - h - inset if c in ("nw", "ne") else y1 + inset
+                cands.append((tx, ty, w, h, rot, corner_side[c]))
+        elif place == "center":
+            rot = rotation_for(None)
+            w, h = dims(rot)
+            cands = [(x1 + (x2 - x1 - w) // 2, y1 + (y2 - y1 - h) // 2, w, h, rot, None)]
+        elif place in ("grid", "scatter"):
+            m = 1 + inset if place == "grid" else inset
+            rot0 = rotation_for(None)
+            w, h = dims(rot0)
+            stepx, stepy = (w + spacing - 1, h + spacing - 1) if place == "grid" else (1, 1)
+            for y in range(y1 + m, y2 - m - h + 1, stepy):
+                for x in range(x1 + m, x2 - m - w + 1, stepx):
+                    rot = rotation_for(None) if it.get("rotation") == "random" else rot0
+                    cw, ch = dims(rot)
+                    if x + cw <= x2 - m and y + ch <= y2 - m:
+                        cands.append((x, y, cw, ch, rot, None))
+            if place == "scatter":
+                rng.shuffle(cands)
+        elif place == "at":
+            for p in it.get("tiles", []):
+                rot = rotation_for(None)
+                w, h = dims(rot)
+                cands.append((int(p[0]), int(p[1]), w, h, rot, None))
+        else:
+            raise ValueError(f"item {n}: unknown placement {place!r}")
+
+        def tiles_of(c):
+            return {(c[0] + i, c[1] + j) for i in range(c[2]) for j in range(c[3])}
+
+        free = [c for c in cands if not (tiles_of(c) & used)]
+        if place in ("along_walls", "grid"):
+            free = _spread_order(free, count)
+        chosen = []
+        for c in free:
+            if count is not None and len(chosen) >= count:
+                break
+            ts = tiles_of(c)
+            if ts & used:
+                continue
+            used |= ts
+            chosen.append(c)
+        if count is not None and len(chosen) < count:
+            skipped.append({"item": n, "asset_id": it["asset_id"], "wanted": count, "placed": len(chosen)})
+        for tx, ty, w, h, rot, side in chosen:
+            cx, cy = tx + w / 2, ty + h / 2
+            if size and side:
+                # Sit flush: the prop's back edge on the wall line (plus inset), not the footprint centre.
+                quarter = round(rot / 90) % 2 == 1
+                depth = size[0] if side in ("east", "west") and not quarter or \
+                    side in ("north", "south") and quarter else size[1]
+                depth = min(depth, h if side in ("north", "south") else w)
+                if side == "north":
+                    cy = y2 - inset - depth / 2
+                elif side == "south":
+                    cy = y1 + inset + depth / 2
+                elif side == "west":
+                    cx = x1 + inset + depth / 2
+                else:
+                    cx = x2 - inset - depth / 2
+            obj = {"asset_id": it["asset_id"], "x": round(cx, 3), "y": round(cy, 3), "rotation": rot}
+            if it.get("scale") is not None:
+                obj["scale"] = it["scale"]
+            objects.append(obj)
+    return {"objects": objects, "skipped": skipped}
+
+
+ASSET_SIZES: dict[str, dict] = {}
+
+
+def measure_sizes(asset_ids: list[str]) -> dict[str, dict]:
+    """Real size in tiles of library objects as they spawn ({w, h, default_scale}: at the asset's
+    default scale, before rotation), cached."""
+    missing = [a for a in dict.fromkeys(asset_ids) if "w" not in ASSET_SIZES.get(a, {})]
+    # A spawn whose art was not cached yet never gets a size, so measure twice: the first pass loads
+    # the art, the second (fresh spawns) reads it.
+    for timeout in (4, 8):
+        if not missing:
+            break
+        res = BRIDGE.call("measure_objects", {"ids": missing, "timeout": timeout}, timeout=30)
+        for k, v in (res or {}).items():
+            if isinstance(v, dict) and "w" in v:
+                ASSET_SIZES[k] = {"w": round(v["w"], 3), "h": round(v["h"], 3),
+                                  "default_scale": round(float(v.get("defaultScale") or 1), 3)}
+            else:
+                ASSET_SIZES[k] = v
+        missing = [a for a in missing if "w" not in ASSET_SIZES.get(a, {})]
+    return {a: ASSET_SIZES.get(a, {"error": "not measured"}) for a in asset_ids}
+
+
+@mcp.tool(structured_output=False)
+def measure_objects(asset_ids: list[str]) -> str:
+    """Real rendered size of library objects in tiles as place_objects spawns them (the asset's
+    default_scale, rotation 0): {"w", "h", "default_scale", "footprint": whole tiles}. Size scales
+    linearly with an explicit scale. Asset names like '_2x1' are often wrong; use this instead."""
+    out = {}
+    for k, v in measure_sizes(asset_ids).items():
+        if "w" in v:
+            v = {**v, "footprint": [_footprint_of(v["w"]), _footprint_of(v["h"])]}
+        out[k] = v
+    return dumps(out)
+
+
+@mcp.tool(structured_output=False)
+def furnish_room(
+    x1: int, y1: int, x2: int, y2: int,
+    items: list[dict],
+    doors: list[dict] | None = None,
+    keep_clear: list[list[int]] | None = None,
+    seed: int | None = None,
+    dry_run: bool = False,
+    floor_id: str | None = None,
+) -> str:
+    """Place props in a rectangular room (x1,y1)-(x2,y2) (grid lines, as for build_room) by rule.
+    items, placed in order, each on free tiles only: {"asset_id": str, "placement": one of
+      "along_walls" (inside the walls, corners excluded; "sides": ["north",...]; "spacing": tiles between
+        candidate slots), "corners" ("corners": ["nw","ne","se","sw"]), "center", "grid" (rows and
+        columns "spacing" apart), "scatter" (random free tiles; needs count), "at" ("tiles": [[x,y],...]),
+      "count"?: int (default: every free slot, spread evenly when limited),
+      "footprint"?: [w,h] whole tiles at rotation 0 (default: measured from the art),
+      "inset"?: tiles in from the walls,
+      "rotation"?: degrees (counter-clockwise) | "face_in" (default along walls and in corners: back to
+        the wall) | "face_out" | "random",
+      "rotation_offset"?: degrees added after, for art whose back is not drawn to the north (e.g. -90
+        for art with its back to the west, like "TC_... Torch Mounted"),
+      "scale"?: float}.
+    Props are measured first (see measure_objects), so footprints match the art and wall props sit
+    flush against the wall; a 90/270 rotation swaps the footprint.
+    doors: same shape as build_room's doors; the 2 tiles in front of each (plus one each side) stay clear.
+    keep_clear: extra [x,y] tiles to leave empty. seed makes scatter/random repeatable.
+    dry_run returns the plan without placing. undo_placement removes the whole batch."""
+    items = [dict(it) for it in items]
+    for it in items:
+        if it.get("placement") == "scatter" and it.get("count") is None:
+            raise ValueError("scatter needs a count")
+    sizes = measure_sizes([it["asset_id"] for it in items])
+    for it in items:
+        sz = sizes.get(it["asset_id"], {})
+        if "w" in sz:
+            k = float(it["scale"]) / sz["default_scale"] if it.get("scale") else 1.0
+            it["size"] = [sz["w"] * k, sz["h"] * k]
+    plan = plan_furnishing(x1, y1, x2, y2, items, doors, keep_clear, seed)
+    if dry_run or not plan["objects"]:
+        return dumps(plan)
+    res = json.loads(place_objects(plan["objects"], floor_id=floor_id))
+    return dumps({"placed": res.get("placed"), "skipped": plan["skipped"], "floorid": res.get("floorid")})
 
 
 def plan_connection(a: dict, b: dict, w: int) -> dict:
