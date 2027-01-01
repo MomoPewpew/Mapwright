@@ -931,6 +931,126 @@ def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
 
 
+def _unit_edges(seg: list) -> set:
+    """Unit grid edges along an axis-aligned segment [[x1,y1],[x2,y2]] (integers)."""
+    (ax, ay), (bx, by) = [(int(round(p[0])), int(round(p[1]))) for p in seg]
+    out = set()
+    if ay == by:
+        for x in range(min(ax, bx), max(ax, bx)):
+            out.add(((x, ay), (x + 1, ay)))
+    elif ax == bx:
+        for y in range(min(ay, by), max(ay, by)):
+            out.add(((ax, y), (ax, y + 1)))
+    else:
+        raise ValueError(f"segment {seg} is not horizontal or vertical")
+    return out
+
+
+def _chain_edges(edges: set) -> list[list[list[int]]]:
+    """Join unit edges into polylines (straight runs merged), following corners."""
+    adj: dict = {}
+    for a, b in edges:
+        adj.setdefault(a, []).append((a, b))
+        adj.setdefault(b, []).append((a, b))
+    left = set(edges)
+    paths = []
+
+    def walk(start):
+        pts = [start]
+        cur = start
+        while True:
+            nxt = next((e for e in adj[cur] if e in left), None)
+            if nxt is None:
+                break
+            left.discard(nxt)
+            cur = nxt[1] if nxt[0] == cur else nxt[0]
+            pts.append(cur)
+            if len(adj[cur]) != 2:  # stop at junctions and dead ends
+                break
+        return pts
+
+    # Start at dead ends and junctions first so open chains are whole, then closed loops.
+    starts = [v for v, es in adj.items() if len(es) != 2] + list(adj)
+    for s in starts:
+        while any(e in left for e in adj[s]):
+            pts = walk(s)
+            simple = [pts[0]]
+            for i in range(1, len(pts) - 1):
+                p, q, r = simple[-1], pts[i], pts[i + 1]
+                if (q[0] - p[0]) * (r[1] - q[1]) != (q[1] - p[1]) * (r[0] - q[0]):
+                    simple.append(q)
+            simple.append(pts[-1])
+            paths.append([list(p) for p in simple])
+    return paths
+
+
+def plan_floorplan(areas: list[dict], walls: list[list] | None = None, doors: list[dict] | None = None) -> dict:
+    """Pure planner behind build_floorplan.
+    areas: [{"x1","y1","x2","y2", "floor_tile_id"?}] rectangles (grid lines); their union is the floor.
+    walls: extra interior wall segments [[x1,y1],[x2,y2]] (axis-aligned), e.g. between touching rooms.
+    doors: [{"from": [x,y], "to": [x,y], "door": bool (default True; False = open gap)}] cut out of
+      any wall. Returns {"floors": [(rect, tile)], "walls": [polyline], "doors": [door]}."""
+    tiles = set()
+    for a in areas:
+        x1, x2 = sorted((int(a["x1"]), int(a["x2"])))
+        y1, y2 = sorted((int(a["y1"]), int(a["y2"])))
+        tiles |= {(x, y) for x in range(x1, x2) for y in range(y1, y2)}
+    edges = set()
+    for (x, y) in tiles:
+        if (x, y - 1) not in tiles:
+            edges.add(((x, y), (x + 1, y)))
+        if (x, y + 1) not in tiles:
+            edges.add(((x, y + 1), (x + 1, y + 1)))
+        if (x - 1, y) not in tiles:
+            edges.add(((x, y), (x, y + 1)))
+        if (x + 1, y) not in tiles:
+            edges.add(((x + 1, y), (x + 1, y + 1)))
+    for w in walls or []:
+        edges |= _unit_edges(w)
+    for d in doors or []:
+        cut = _unit_edges([d["from"], d["to"]])
+        missing = cut - edges
+        if missing:
+            raise ValueError(f"door {d['from']}-{d['to']} is not on a wall (no wall along {sorted(missing)[:2]})")
+        edges -= cut
+    floors = [((a["x1"], a["y1"], a["x2"], a["y2"]), a.get("floor_tile_id")) for a in areas]
+    return {"floors": floors, "walls": _chain_edges(edges), "doors": [d for d in doors or [] if d.get("door", True)]}
+
+
+@mcp.tool(structured_output=False)
+def build_floorplan(
+    areas: list[dict],
+    floor_tile_id: str,
+    wall_id: str,
+    door_wall_id: str | None = None,
+    walls: list[list[list[int]]] | None = None,
+    doors: list[dict] | None = None,
+    floor_id: str | None = None,
+) -> str:
+    """Build a whole floor plan from overlapping/touching rectangles: rooms, halls and corridors merge
+    into one floor, and walls are traced around the outline automatically (no walls between touching
+    rectangles unless you add them).
+    areas: [{"x1","y1","x2","y2" (grid lines), "floor_tile_id"?: str (default floor_tile_id)}], painted in
+      order, so later areas paint over earlier ones (e.g. a dais or carpet of another tile).
+    walls: extra interior walls as segments [[x1,y1],[x2,y2]] (horizontal or vertical).
+    doors: [{"from": [x,y], "to": [x,y], "door"?: bool}] on any wall (outline or interior): the gap is cut
+      and, unless "door": false (an open archway), a door is placed with door_wall_id.
+    For non-rectangular rooms use paint_floor and draw_walls afterwards (cut their doorway with a door
+    entry here)."""
+    plan = plan_floorplan(areas, walls, doors)
+    for (x1, y1, x2, y2), tile in plan["floors"]:
+        paint_floor([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], tile or floor_tile_id, floor_id=floor_id)
+    for path in plan["walls"]:
+        draw_walls(path, wall_id, floor_id=floor_id)
+    placed = []
+    if door_wall_id:
+        for d in plan["doors"]:
+            add_door(d["from"], d["to"], door_wall_id, floor_id=floor_id)
+            placed.append([d["from"], d["to"]])
+    return dumps({"walls": plan["walls"], "doors": placed,
+                  "note": "" if door_wall_id or not plan["doors"] else "no door_wall_id: doorways left open"})
+
+
 # Rotation (degrees, counter-clockwise in Codex) that puts the back of a prop drawn with its back to
 # the north (chairs, shelves: the usual top-down convention) against the given wall.
 WALL_ROTATION = {"north": 0, "west": 90, "south": 180, "east": 270}
@@ -1096,6 +1216,9 @@ def plan_furnishing(x1: int, y1: int, x2: int, y2: int, items: list[dict], doors
 ASSET_SIZES: dict[str, dict] = {}
 
 
+MEASURE_BATCH = 4
+
+
 def measure_sizes(asset_ids: list[str]) -> dict[str, dict]:
     """Real size in tiles of library objects as they spawn ({w, h, default_scale}: at the asset's
     default scale, before rotation), cached."""
@@ -1105,8 +1228,12 @@ def measure_sizes(asset_ids: list[str]) -> dict[str, dict]:
     for timeout in (4, 8):
         if not missing:
             break
-        res = BRIDGE.call("measure_objects", {"ids": missing, "timeout": timeout}, timeout=30)
-        for k, v in (res or {}).items():
+        # Spawning many props at once starves the art loader: measure in small batches.
+        res = {}
+        for i in range(0, len(missing), MEASURE_BATCH):
+            res.update(BRIDGE.call("measure_objects", {"ids": missing[i:i + MEASURE_BATCH],
+                                                       "timeout": timeout}, timeout=30) or {})
+        for k, v in res.items():
             if isinstance(v, dict) and "w" in v:
                 ASSET_SIZES[k] = {"w": round(v["w"], 3), "h": round(v["h"], 3),
                                   "default_scale": round(float(v.get("defaultScale") or 1), 3)}
@@ -1407,7 +1534,20 @@ def list_object_folders(query: str | None = None) -> str:
 @mcp.tool(structured_output=False)
 def create_object_folder(name: str, parent_folder: str | None = None) -> str:
     """Create an object library folder; returns its id."""
-    return dumps(BRIDGE.call("create_object_folder", {"name": name, "parentFolder": parent_folder}))
+    def folder_ids() -> set[str]:
+        res = BRIDGE.call("list_object_folders", {"query": None}) or []
+        return {f.get("id") for f in res if isinstance(f, dict)}
+    before = folder_ids()
+    res = BRIDGE.call("create_object_folder", {"name": name, "parentFolder": parent_folder})
+    if isinstance(res, dict) and res.get("id"):
+        return dumps(res)
+    # UploadNewObjectFolder does not return the id: find the new folder by diffing the list.
+    for _ in range(10):
+        new = folder_ids() - before
+        if new:
+            return dumps({"id": sorted(new)[0], "name": name})
+        time.sleep(0.5)
+    return dumps({"error": "folder created but its id was not found; see list_object_folders"})
 
 
 @mcp.tool(structured_output=False)

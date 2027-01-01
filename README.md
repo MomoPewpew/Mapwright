@@ -51,7 +51,7 @@ on both sides).
 | State | `get_state`, `list_maps`, `create_map`, `change_map` |
 | Asset search | `list_assets` (floors, walls, objects, terrain, tilesheets, biomes, brushes) |
 | Geometry | `build_room`, `paint_floor`, `draw_walls`, `add_door`, `erase`, `draw_geometry_raw` |
-| Generation | `build_dungeon` (rooms plus connections: straight or L corridors that avoid other rooms, doors cut and placed) |
+| Generation | `build_floorplan` (a whole floor plan from overlapping rectangles: one floor and outer wall outline, interior walls, doors cut in), `build_dungeon` (rooms plus connections: straight or L corridors that avoid other rooms, doors cut and placed) |
 | Floors | `create_floor`, `set_floor_properties`, `delete_floor` |
 | Lighting | `set_lighting` (time of day, ambient light, indoor/outdoor colours, underground illumination) |
 | Zones | `list_zone_types`, `add_zone`, `list_zones`, `remove_zone`, `check_tiles` (difficult terrain, water, concealment...) |
@@ -108,6 +108,15 @@ walls on the grid. (Codex itself puts tile centres on integers; the server conve
   recoloured with `tint` (it multiplies); their `hueshift` has no visible effect. Tilesheets respond
   to `hueshift`. Image rules: walls need multiples of 128×64 px, floors multiples of 128 px,
   terrain square multiples of 128 px. Objects are imported through `dmhub.CreateObjectImporter`.
+- Tilesheets: without `oneLargeTile=true` Codex picks random cells of the image per tile, which
+  looks patchy for large textures; `randomOrientation=false` stops cells being rotated. `scale`
+  works in powers of two (each step doubles or halves the texture's size on the map).
+- Openable doors can be made from door art: pad it to a wall strip (e.g. 256×128 px for a
+  2-tile door) and create it as a wall with `openable: true`.
+- `measure_objects` spawns at most 4 props at a time; larger batches starve the art loader and
+  every measurement times out.
+- `UploadNewObjectFolder` returns no id; `create_object_folder` finds the new folder by diffing
+  the folder list.
 
 ## TODO
 
