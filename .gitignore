@@ -1,0 +1,5 @@
+.venv/
+__pycache__/
+*.pyc
+# machine-specific MCP registration (copy from .mcp.json.example)
+.mcp.json

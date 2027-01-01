@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mapwright": {
+      "command": "/ABSOLUTE/PATH/TO/Mapwright/.venv/bin/python",
+      "args": ["/ABSOLUTE/PATH/TO/Mapwright/mapwright_server.py"]
+    }
+  }
+}
