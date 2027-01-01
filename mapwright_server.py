@@ -10,6 +10,7 @@ Coordinates are map tiles: x grows east, y grows NORTH (up on screen).
 from __future__ import annotations
 
 import io
+import math
 import json
 import os
 import queue
@@ -40,7 +41,35 @@ DOCS_DIR = Path(os.path.expanduser(os.environ.get(
     "~/.steam/steam/steamapps/common/Draw Steel Codex/mcp-server/lua-api-docs",
 )))
 FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-PREVIEW_OFFSET = -0.5  # tiles; see screenshot()
+# Mapwright coordinates put GRID LINES on integers: tile (x, y) spans
+# (x, y)-(x+1, y+1), and Codex's tile index for it is (x, y). Codex world
+# coordinates put tile CENTRES on integers, so world = mapwright - 0.5.
+# Map bounds from Codex are tile indices (x2/y2 exclusive), which are exactly
+# the grid-line extents in Mapwright coordinates.
+GRID_OFFSET = 0.5
+
+
+def to_world(v: float) -> float:
+    return float(v) - GRID_OFFSET
+
+
+def from_world(v: float | None) -> float | None:
+    return None if v is None else round(float(v) + GRID_OFFSET, 4)
+
+
+def objects_from_world(items: Any) -> Any:
+    """Shift x/y of object records (from Codex) into Mapwright coordinates."""
+    if isinstance(items, list):
+        for o in items:
+            if isinstance(o, dict) and "x" in o and "y" in o:
+                o["x"], o["y"] = from_world(o["x"]), from_world(o["y"])
+    return items
+
+
+def bounds_from_world(b: Any) -> Any:
+    if isinstance(b, dict) and "x1" in b:
+        return {k: from_world(v) for k, v in b.items()}
+    return b
 
 
 def log(msg: str) -> None:
@@ -207,7 +236,7 @@ def flatten(points: list[list[float]]) -> list[float]:
     for p in points:
         if len(p) != 2:
             raise ValueError(f"each point must be [x, y], got {p!r}")
-        out.extend([float(p[0]), float(p[1])])
+        out.extend([to_world(p[0]), to_world(p[1])])
     return out
 
 
@@ -315,8 +344,10 @@ def rect_perimeter_paths(x1: float, y1: float, x2: float, y2: float,
 INSTRUCTIONS = """\
 Mapwright builds maps in Draw Steel Codex (a VTT) through a Lua bridge mod.
 
-Coordinates are map TILES. x grows east (right), y grows NORTH (up on screen).
-Tile (0,0) is near the map centre; get_state shows the map bounds.
+Coordinates: integers are GRID LINES. Tile (x, y) is the square from (x, y) to
+(x+1, y+1); its centre is (x+0.5, y+0.5). x grows east (right), y grows NORTH
+(up on screen). Draw walls and room corners on integers so they follow the
+grid; put props at tile centres. get_state shows the map bounds.
 
 Workflow:
 1. get_state to see the current map/floors (or create_map for a new one).
@@ -326,7 +357,7 @@ Workflow:
    'terrain' (ground fills).
 3. Build with build_room / paint_floor / draw_walls / add_door / erase /
    set_elevation / place_objects. Each drawing call is one undo step (undo);
-   props are removed with delete_objects instead. Prop art is anchored near
+   props are removed with undo_placement or delete_objects instead. Prop art is anchored near
    its base and drawn higher on raised ground, so it can appear ~0.5-1 tile
    north of its x,y: check placement with a screenshot.
 4. Check your work with screenshot: mode='map' renders the map itself (lit, no
@@ -334,7 +365,10 @@ Workflow:
    coordinates (x labels in yellow along the top, y labels in cyan on the
    left); mode='view' grabs the live Codex screen (UI, grid, tokens) after
    framing the camera.
-5. Asset library: get_asset / update_asset / duplicate_asset / create_asset
+5. Rules and atmosphere: add_zone marks Draw Steel terrain (difficult
+   terrain, water, lava, darkness...); set_lighting sets time of day and
+   light colours; create_floor / set_floor_properties for storeys.
+6. Asset library: get_asset / update_asset / duplicate_asset / create_asset
    (from an image file) / delete_asset for objects, walls and tilesheets.
    Prefer duplicate_asset over editing shared assets in place.
 run_lua is an escape hatch; lua_docs searches the engine's Lua API docs.
@@ -347,8 +381,13 @@ Point = list[float]
 
 @mcp.tool(structured_output=False)
 def get_state() -> str:
-    """Current map (id, name, tile bounds, floors with ids), current floor, camera, and whether Codex is connected."""
-    return dumps(BRIDGE.call("get_state"))
+    """Current map (id, name, bounds in grid coordinates, floors with ids), current floor and camera."""
+    st = BRIDGE.call("get_state")
+    cam = st.get("camera") if isinstance(st, dict) else None
+    if cam:
+        cam["x"], cam["y"] = from_world(cam.get("x")), from_world(cam.get("y"))
+        cam["bounds"] = bounds_from_world(cam.get("bounds"))
+    return dumps(st)
 
 
 @mcp.tool(structured_output=False)
@@ -513,6 +552,9 @@ def erase(
     elif what == "invisible_walls":
         args["walls"] = True
         args["eraseInvisibleOnly"] = True
+    else:  # "all": the engine erases nothing unless walls/floor are named
+        args["walls"] = True
+        args["floor"] = True
     return dumps(BRIDGE.call("draw_geometry", args))
 
 
@@ -521,7 +563,10 @@ def draw_geometry_raw(options: dict, floor_id: str | None = None) -> str:
     """Full-control pass-through to MapFloorLua:ExecutePolygonOperation. options keys: points (list of
     interleaved [x1,y1,x2,y2,...] paths), tileid, wallid, wallheight, erase, eraseInvisibleOnly, walls,
     floor, solid, closed, terrain, layer, fade, doorOpen, doorLocked, doorSecret."""
-    return dumps(BRIDGE.call("draw_geometry", {**options, "floorid": floor_id}))
+    opts = dict(options)
+    if "points" in opts:
+        opts["points"] = [[to_world(v) for v in path] for path in opts["points"]]
+    return dumps(BRIDGE.call("draw_geometry", {**opts, "floorid": floor_id}))
 
 
 @mcp.tool(structured_output=False)
@@ -541,17 +586,22 @@ def set_elevation(
     polygon uses points. add=True raises/lowers by height; otherwise sets it. opacity 0-1 blends."""
     return dumps(BRIDGE.call("change_elevation", {
         "type": shape, "height": height, "add": add, "opacity": opacity,
-        "p1": {"x": p1[0], "y": p1[1]} if p1 else None,
-        "p2": {"x": p2[0], "y": p2[1]} if p2 else None,
-        "center": {"x": center[0], "y": center[1]} if center else None,
-        "radius": radius, "points": points, "floorid": floor_id,
+        "p1": {"x": to_world(p1[0]), "y": to_world(p1[1])} if p1 else None,
+        "p2": {"x": to_world(p2[0]), "y": to_world(p2[1])} if p2 else None,
+        "center": {"x": to_world(center[0]), "y": to_world(center[1])} if center else None,
+        "radius": radius, "floorid": floor_id,
+        "points": [[to_world(p[0]), to_world(p[1])] for p in points] if points else None,
     }))
 
 
 @mcp.tool(structured_output=False)
 def sample_altitude(points: list[Point], floor_id: str | None = None) -> str:
-    """Read the ground altitude at each [x, y] tile point."""
-    return dumps(BRIDGE.call("sample_altitude", {"points": points, "floorid": floor_id}))
+    """Read the ground altitude of the tile containing each [x, y] point."""
+    tiles = [[math.floor(p[0]), math.floor(p[1])] for p in points]
+    res = BRIDGE.call("sample_altitude", {"points": tiles, "floorid": floor_id})
+    for r, p in zip(res, points):
+        r["x"], r["y"] = p[0], p[1]
+    return dumps(res)
 
 
 @mcp.tool(structured_output=False)
@@ -563,12 +613,18 @@ def fill_terrain(terrain_id: str | None) -> str:
 @mcp.tool(structured_output=False)
 def place_objects(objects: list[dict], floor_id: str | None = None) -> str:
     """Place props. objects: list of {"asset_id": str, "x": float, "y": float, "rotation"?: degrees,
-    "scale"?: float, "zorder"?: int}. Returns the new instance ids."""
+    "scale"?: float, "zorder"?: int}. x,y is where the prop's pivot goes: use a tile centre such as
+    (3.5, 2.5) for a 1x1 prop. Returns the new instance ids."""
     specs = [{
-        "assetid": o.get("asset_id") or o.get("assetid"), "x": o["x"], "y": o["y"],
+        "assetid": o.get("asset_id") or o.get("assetid"), "x": to_world(o["x"]), "y": to_world(o["y"]),
         "rotation": o.get("rotation"), "scale": o.get("scale"), "zorder": o.get("zorder"),
     } for o in objects]
-    return dumps(BRIDGE.call("place_objects", {"objects": specs, "floorid": floor_id}))
+    res = BRIDGE.call("place_objects", {"objects": specs, "floorid": floor_id})
+    objects_from_world(res.get("placed"))
+    ids = [o["id"] for o in res.get("placed", []) if isinstance(o, dict) and o.get("id")]
+    if ids:
+        PLACEMENT_JOURNAL.append({"ids": ids, "floorid": res.get("floorid")})
+    return dumps(res)
 
 
 @mcp.tool(structured_output=False)
@@ -576,15 +632,29 @@ def list_map_objects(
     x1: float | None = None, y1: float | None = None, x2: float | None = None, y2: float | None = None,
     query: str | None = None, limit: int = 200, floor_id: str | None = None,
 ) -> str:
-    """List objects placed on a floor, optionally within a tile rectangle and/or matching a name query."""
-    rect = {"x1": x1, "y1": y1, "x2": x2, "y2": y2} if None not in (x1, y1, x2, y2) else None
-    return dumps(BRIDGE.call("list_map_objects", {"rect": rect, "query": query, "limit": limit, "floorid": floor_id}))
+    """List objects placed on a floor, optionally within a rectangle and/or matching a name query."""
+    rect = None
+    if None not in (x1, y1, x2, y2):
+        rect = {"x1": to_world(min(x1, x2)), "y1": to_world(min(y1, y2)),
+                "x2": to_world(max(x1, x2)), "y2": to_world(max(y1, y2))}
+    res = BRIDGE.call("list_map_objects", {"rect": rect, "query": query, "limit": limit, "floorid": floor_id})
+    objects_from_world(res.get("items"))
+    return dumps(res)
 
 
 @mcp.tool(structured_output=False)
 def update_objects(objects: list[dict], floor_id: str | None = None) -> str:
     """Move/rotate/scale placed objects. objects: list of {"id": str, "x"?, "y"?, "rotation"?, "scale"?, "zorder"?}."""
-    return dumps(BRIDGE.call("update_objects", {"objects": objects, "floorid": floor_id}))
+    specs = []
+    for o in objects:
+        o = dict(o)
+        if "x" in o:
+            o["x"] = to_world(o["x"])
+        if "y" in o:
+            o["y"] = to_world(o["y"])
+        specs.append(o)
+    res = BRIDGE.call("update_objects", {"objects": specs, "floorid": floor_id})
+    return dumps(objects_from_world(res))
 
 
 @mcp.tool(structured_output=False)
@@ -598,10 +668,15 @@ def frame_view(
     x1: float | None = None, y1: float | None = None, x2: float | None = None, y2: float | None = None,
     x: float | None = None, y: float | None = None, margin: float | None = None,
 ) -> str:
-    """Move the user's camera: frame a tile rectangle (x1,y1,x2,y2), centre on (x,y), or with no args frame the whole map."""
-    return dumps(BRIDGE.call("frame_view", {
-        "x1": x1, "y1": y1, "x2": x2, "y2": y2, "x": x, "y": y, "margin": margin,
-    }))
+    """Move the user's camera: frame a rectangle (x1,y1,x2,y2), centre on (x,y), or with no args frame the whole map."""
+    # FrameMapArea takes tile indices with x2/y2 exclusive: the same numbers as grid-line extents.
+    res = BRIDGE.call("frame_view", {
+        "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+        "x": to_world(x) if x is not None else None, "y": to_world(y) if y is not None else None,
+        "margin": margin,
+    })
+    res["bounds"] = bounds_from_world(res.get("bounds"))
+    return dumps(res)
 
 
 @mcp.tool(structured_output=False)
@@ -616,7 +691,8 @@ def screenshot(
     rectangle x1,y1,x2,y2 if given. grid=True overlays tile lines with coordinate labels (x yellow along
     the top, y cyan on the left; y grows upward). Does not move the user's camera.
     mode='view': the live Codex screen as the user sees it (UI, grid, tokens, door icons). If a rectangle
-    is given the camera is framed on it first. Needs Codex in tabletop mode."""
+    is given the camera is framed on it first; grid=True overlays the same labelled grid. Needs Codex in
+    tabletop mode."""
     region = None if None in (x1, y1, x2, y2) else {
         "x1": min(x1, x2), "y1": min(y1, y2), "x2": max(x1, x2), "y2": max(y1, y2)}
     if mode == "view":
@@ -624,16 +700,28 @@ def screenshot(
             BRIDGE.call("frame_view", {**region, "settle": 0.6})
         res = BRIDGE.call("capture_view")
         path = wait_for_image(win_to_linux(res["folder"]))
-        img = PILImage.open(path)
-        return [dumps({"mode": "view", "camera_bounds": res.get("bounds"), "file": str(path)}), encode(img, max_size)]
+        img = PILImage.open(path).convert("RGB")
+        cb = bounds_from_world(res.get("bounds"))
+        if grid and cb:
+            # cameraBounds is the whole frame in world units (HUD panels draw over it).
+            def view_px(x: float, y: float) -> tuple[float, float]:
+                return ((x - cb["x1"]) / (cb["x2"] - cb["x1"]) * img.width,
+                        (cb["y2"] - y) / (cb["y2"] - cb["y1"]) * img.height)
+            span = max(cb["x2"] - cb["x1"], cb["y2"] - cb["y1"])
+            rect = {"x1": math.floor(cb["x1"]), "y1": math.floor(cb["y1"]),
+                    "x2": math.ceil(cb["x2"]), "y2": math.ceil(cb["y2"])}
+            draw_grid(img, view_px, rect, label_every=1 if span <= 16 else (5 if span <= 80 else 10))
+        return [dumps({"mode": "view", "camera_bounds": cb, "file": str(path)}), encode(img, max_size)]
 
     # map mode: render big enough that a cropped region still has detail
     res = BRIDGE.call("capture_map", {"maxDimension": 4096 if region else 2048}, timeout=60)
     path = win_to_linux(res["path"])
     img = PILImage.open(path).convert("RGB")
-    # The preview covers the map's tile bounds shifted by half a tile
-    # (calibrated against walls drawn at known coordinates).
-    b = {k: v + PREVIEW_OFFSET for k, v in res["bounds"].items()}
+    # The preview runs from the centre of the first tile to the centre of the
+    # last one, i.e. half a tile inside the map's grid-line extents on every
+    # side (measured with walls drawn at x = -20, 0, 20).
+    rb = res["bounds"]
+    b = {"x1": rb["x1"] + 0.5, "y1": rb["y1"] + 0.5, "x2": rb["x2"] - 0.5, "y2": rb["y2"] - 0.5}
     W, H = img.size
     sx = W / (b["x2"] - b["x1"])
     sy = H / (b["y2"] - b["y1"])
@@ -661,6 +749,277 @@ def screenshot(
         draw_grid(img, to_px, shown, label_every=1 if span <= 16 else (5 if span <= 80 else 10))
     info = {"mode": "map", "region": shown, "map_bounds": res["bounds"], "pixels_per_tile": round(scale_x, 1), "file": str(path)}
     return [dumps(info), encode(img, max_size)]
+
+
+# ---------------------------------------------------------------- floors
+@mcp.tool(structured_output=False)
+def create_floor(name: str, parent_floor_id: str | None = None, properties: dict | None = None) -> str:
+    """Add a floor (storey) to the current map, or with parent_floor_id a layer inside that floor.
+    properties are floor fields (see set_floor_properties). Switch to it with change_map(map_id, floor_id)."""
+    return dumps(BRIDGE.call("create_floor", {
+        "name": name, "parentFloor": parent_floor_id, "properties": properties}, timeout=60))
+
+
+@mcp.tool(structured_output=False)
+def set_floor_properties(properties: dict, floor_id: str | None = None) -> str:
+    """Edit a floor: description (name), invisible, locked, opacity (0-100), roof, canopy,
+    ceiling ('auto'|'yes'|'no'), floorHeightInTiles, shadowCasting, shareLighting, shareVision..."""
+    return dumps(BRIDGE.call("set_floor_properties", {"properties": properties, "floorid": floor_id}))
+
+
+@mcp.tool(structured_output=False)
+def delete_floor(floor_id: str) -> str:
+    """Delete a floor and its layers (everything drawn on it). Not the floor currently shown."""
+    return dumps(BRIDGE.call("delete_floor", {"floorid": floor_id}))
+
+
+# ---------------------------------------------------------------- lighting
+@mcp.tool(structured_output=False)
+def set_lighting(
+    time_of_day_hours: float | None = None,
+    ambient_light: float | None = None,
+    underground_illumination: float | None = None,
+    indoor_color: dict | None = None,
+    outdoor_color: dict | None = None,
+) -> str:
+    """Read (no arguments) or change lighting. time_of_day_hours 0-24 (12 = noon light, evenings are
+    warm and dark; it moves the game clock). ambient_light and underground_illumination are 0-1 and
+    game-wide. indoor_color / outdoor_color {r,g,b} (0-1) tint this map's light. For light sources
+    place objects with a Light component (list_assets kind='objects' query='light')."""
+    return dumps(BRIDGE.call("lighting", {
+        "timeOfDayHours": time_of_day_hours, "ambientLight": ambient_light,
+        "undergroundIllumination": underground_illumination,
+        "indoorColor": indoor_color, "outdoorColor": outdoor_color,
+    }))
+
+
+# ---------------------------------------------------------------- zones
+def tiles_in_polygon(poly: list[Point]) -> list[list[int]]:
+    """Tiles whose centre lies inside the polygon (Mapwright coordinates)."""
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    out = []
+    n = len(poly)
+    for ty in range(math.floor(min(ys)), math.ceil(max(ys))):
+        for tx in range(math.floor(min(xs)), math.ceil(max(xs))):
+            cx, cy = tx + 0.5, ty + 0.5
+            inside = False
+            j = n - 1
+            for i in range(n):
+                (ax, ay), (bx, by) = poly[i], poly[j]
+                if (ay > cy) != (by > cy) and cx < ax + (cy - ay) * (bx - ax) / (by - ay):
+                    inside = not inside
+                j = i
+            if inside:
+                out.append([tx, ty])
+    return out
+
+
+@mcp.tool(structured_output=False)
+def list_zone_types() -> str:
+    """Draw Steel terrain zone types (Difficult Terrain, Water, Deep Water, Lava, Darkness,
+    Concealing, Rocky, ...) with their rules flags and descriptions."""
+    return dumps(BRIDGE.call("list_zone_types"))
+
+
+@mcp.tool(structured_output=False)
+def add_zone(
+    zone_type: str,
+    polygon: list[Point] | None = None,
+    tiles: list[list[int]] | None = None,
+    name: str | None = None,
+    player_visible: bool = True,
+    color: str | None = None,
+    height: float | None = None,
+    floor_id: str | None = None,
+) -> str:
+    """Mark terrain with rules: zone_type is a name or id from list_zone_types. Give a polygon of [x, y]
+    corners (a rectangle is 4 corners; tiles whose centres fall inside are included) or explicit tile
+    indices [[x, y], ...] (tile (x, y) spans x..x+1, y..y+1). color '#rrggbb' for the stripe overlay;
+    height limits it to that many tiles above ground (omit for unlimited)."""
+    locs = tiles or []
+    if polygon:
+        locs = locs + tiles_in_polygon(polygon)
+    if not locs:
+        raise ValueError("give a polygon or tiles")
+    return dumps(BRIDGE.call("set_zone", {
+        "zoneType": zone_type, "locs": locs, "name": name, "playerVisible": player_visible,
+        "color": color, "height": height, "floorid": floor_id,
+    }))
+
+
+@mcp.tool(structured_output=False)
+def list_zones(with_tiles: bool = False, floor_id: str | None = None) -> str:
+    """List the terrain zones on a floor (id, type, name, tile count)."""
+    return dumps(BRIDGE.call("list_zones", {"withTiles": with_tiles, "floorid": floor_id}))
+
+
+@mcp.tool(structured_output=False)
+def remove_zone(zone_id: str, floor_id: str | None = None) -> str:
+    """Delete a terrain zone."""
+    return dumps(BRIDGE.call("remove_zone", {"zoneid": zone_id, "floorid": floor_id}))
+
+
+@mcp.tool(structured_output=False)
+def check_tiles(points: list[Point]) -> str:
+    """Rules check for the tiles containing each [x, y] point: is it difficult terrain?"""
+    tiles = [[math.floor(p[0]), math.floor(p[1])] for p in points]
+    res = BRIDGE.call("tile_rules", {"points": tiles})
+    for r, p in zip(res, points):
+        r["x"], r["y"] = p[0], p[1]
+    return dumps(res)
+
+
+# ---------------------------------------------------------------- prop journal
+PLACEMENT_JOURNAL: list[dict] = []
+
+
+@mcp.tool(structured_output=False)
+def undo_placement(batches: int = 1) -> str:
+    """Remove the props added by the last place_objects call(s) in this session (engine undo can't)."""
+    removed = []
+    for _ in range(max(0, batches)):
+        if not PLACEMENT_JOURNAL:
+            break
+        entry = PLACEMENT_JOURNAL.pop()
+        removed.append(BRIDGE.call("delete_objects", {"ids": entry["ids"], "floorid": entry["floorid"]}))
+    return dumps({"removed": removed, "remaining_batches": len(PLACEMENT_JOURNAL)})
+
+
+# ---------------------------------------------------------------- generation
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
+
+
+def plan_connection(a: dict, b: dict, w: int) -> dict:
+    """Plan a corridor between rooms a and b (dicts with x1,y1,x2,y2 on integers).
+
+    Returns {"candidates": [plan, ...]}, each plan being
+    {"doors": [(room_key, side, offset)], "floors": [rect], "walls": [polyline]}.
+    Straight corridor when the rooms overlap enough on one axis, else an L:
+    leave a through its east/west side, turn, and enter b through its
+    south/north side.
+    """
+    doors, floors, walls = [], [], []
+    ox1, ox2 = max(a["x1"], b["x1"]), min(a["x2"], b["x2"])
+    oy1, oy2 = max(a["y1"], b["y1"]), min(a["y2"], b["y2"])
+    if ox2 - ox1 >= w + 2 and (a["y2"] <= b["y1"] or b["y2"] <= a["y1"]):
+        cx = math.floor((ox1 + ox2) / 2 - w / 2)
+        lo, hi = (a, b) if a["y2"] <= b["y1"] else (b, a)
+        doors += [(lo["key"], "north", cx - lo["x1"]), (hi["key"], "south", cx - hi["x1"])]
+        if hi["y1"] > lo["y2"]:
+            floors.append((cx, lo["y2"], cx + w, hi["y1"]))
+            walls += [[[cx, lo["y2"]], [cx, hi["y1"]]], [[cx + w, lo["y2"]], [cx + w, hi["y1"]]]]
+        return {"candidates": [{"doors": doors, "floors": floors, "walls": walls}]}
+    if oy2 - oy1 >= w + 2 and (a["x2"] <= b["x1"] or b["x2"] <= a["x1"]):
+        cy = math.floor((oy1 + oy2) / 2 - w / 2)
+        lf, rt = (a, b) if a["x2"] <= b["x1"] else (b, a)
+        doors += [(lf["key"], "east", cy - lf["y1"]), (rt["key"], "west", cy - rt["y1"])]
+        if rt["x1"] > lf["x2"]:
+            floors.append((lf["x2"], cy, rt["x1"], cy + w))
+            walls += [[[lf["x2"], cy], [rt["x1"], cy]], [[lf["x2"], cy + w], [rt["x1"], cy + w]]]
+        return {"candidates": [{"doors": doors, "floors": floors, "walls": walls}]}
+    if ox2 > ox1 or oy2 > oy1:
+        raise ValueError(f"rooms {a['key']} and {b['key']} overlap or touch without room for a "
+                         f"{w}-wide door; move them apart")
+    for r in (a, b):
+        if min(r["x2"] - r["x1"], r["y2"] - r["y1"]) < w + 2:
+            raise ValueError(f"room {r['key']} is too small for a {w}-wide corridor door")
+    # Two ways to bend: leave a sideways then turn into b, or the mirror image
+    # (leave b sideways and turn into a, i.e. leave a vertically).
+    return {"candidates": [plan_l(a, b, w), plan_l(b, a, w)]}
+
+
+def plan_l(a: dict, b: dict, w: int) -> dict:
+    """L corridor: out of a's east/west side, turn, into b's south/north side."""
+    east = b["x1"] >= a["x2"]
+    north = b["y1"] >= a["y2"]
+    cy = _clamp(math.floor((a["y1"] + a["y2"]) / 2 - w / 2), a["y1"] + 1, a["y2"] - 1 - w)
+    bx = _clamp(math.floor((b["x1"] + b["x2"]) / 2 - w / 2), b["x1"] + 1, b["x2"] - 1 - w)
+    sx = a["x2"] if east else a["x1"]
+    ey = b["y1"] if north else b["y2"]
+    x_far, x_in = (bx + w, bx) if east else (bx, bx + w)
+    y_out, y_in = (cy, cy + w) if north else (cy + w, cy)
+    walls = [[[sx, y_out], [x_far, y_out], [x_far, ey]], [[sx, y_in], [x_in, y_in], [x_in, ey]]]
+    floors = [(min(sx, bx), cy, max(sx, bx + w), cy + w), (bx, min(cy, ey), bx + w, max(cy + w, ey))]
+    doors = [(a["key"], "east" if east else "west", cy - a["y1"]),
+             (b["key"], "south" if north else "north", bx - b["x1"])]
+    return {"doors": doors, "floors": floors, "walls": walls}
+
+
+def _overlaps(r1: tuple, r2: tuple) -> bool:
+    return r1[0] < r2[2] and r2[0] < r1[2] and r1[1] < r2[3] and r2[1] < r1[3]
+
+
+@mcp.tool(structured_output=False)
+def build_dungeon(
+    rooms: list[dict],
+    connections: list[dict],
+    floor_tile_id: str,
+    wall_id: str,
+    door_wall_id: str | None = None,
+    corridor_floor_tile_id: str | None = None,
+    corridor_width: int = 2,
+    floor_id: str | None = None,
+) -> str:
+    """Build several rooms and the corridors between them in one call.
+    rooms: [{"name": str, "x1", "y1", "x2", "y2" (integers, grid lines), "floor_tile_id"?: str}].
+    connections: [{"from": name, "to": name, "width"?: int}]. Rooms that overlap enough on one axis get a
+    straight corridor; otherwise an L-shaped one (out of 'from' east/west, into 'to' south/north).
+    Adjacent rooms (sharing a wall line) just get a doorway. Door gaps are cut into the room walls and,
+    with door_wall_id, doors are placed in them. Plan rooms with a few tiles of space between them."""
+    by_name = {}
+    for r in rooms:
+        key = r["name"]
+        by_name[key] = {"key": key, **{k: int(round(r[k])) for k in ("x1", "y1", "x2", "y2")},
+                        "tile": r.get("floor_tile_id") or floor_tile_id}
+        rr = by_name[key]
+        rr["x1"], rr["x2"] = sorted((rr["x1"], rr["x2"]))
+        rr["y1"], rr["y2"] = sorted((rr["y1"], rr["y2"]))
+    plans = []
+    warnings = []
+    corridor_rects: list[tuple] = []
+    for c in connections:
+        a, b = by_name[c["from"]], by_name[c["to"]]
+        cands = plan_connection(a, b, int(c.get("width", corridor_width)))["candidates"]
+        others = [(r["x1"], r["y1"], r["x2"], r["y2"]) for k, r in by_name.items() if k not in (a["key"], b["key"])]
+
+        def clashes(plan: dict) -> int:
+            return sum(1 for f in plan["floors"] for o in others + corridor_rects if _overlaps(f, o))
+
+        best = min(cands, key=clashes)
+        if clashes(best):
+            warnings.append(f"corridor {c['from']} -> {c['to']} crosses another room or corridor; "
+                            "move rooms apart or reorder connections")
+        corridor_rects.extend(best["floors"])
+        plans.append((c, best))
+    room_doors: dict[str, list[dict]] = {k: [] for k in by_name}
+    for c, plan in plans:
+        width = int(c.get("width", corridor_width))
+        for key, side, offset in plan["doors"]:
+            room_doors[key].append({"side": side, "offset": offset, "width": width})
+    # Adjacent rooms share a wall line: cut the gap in both, but place one door.
+    built = []
+    placed_door_segments: set = set()
+    for key, r in by_name.items():
+        res = json.loads(build_room(r["x1"], r["y1"], r["x2"], r["y2"], floor_tile_id=r["tile"],
+                                    wall_id=wall_id, doors=room_doors[key], door_wall_id=None,
+                                    floor_id=floor_id))
+        for seg in res.get("door_segments", []):
+            k = (tuple(seg["from"]), tuple(seg["to"]))
+            if door_wall_id and k not in placed_door_segments:
+                placed_door_segments.add(k)
+                add_door(seg["from"], seg["to"], door_wall_id, floor_id=floor_id)
+        built.append({"room": key, "doors": res.get("door_segments", [])})
+    corridors = []
+    for c, plan in plans:
+        for (x1, y1, x2, y2) in plan["floors"]:
+            paint_floor([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], corridor_floor_tile_id or floor_tile_id,
+                        floor_id=floor_id)
+        for path in plan["walls"]:
+            draw_walls(path, wall_id, floor_id=floor_id)
+        corridors.append({"from": c["from"], "to": c["to"], "floors": plan["floors"], "walls": plan["walls"]})
+    return dumps({"rooms": built, "corridors": corridors, "warnings": warnings})
 
 
 AssetKind = Literal["object", "wall", "tilesheet"]

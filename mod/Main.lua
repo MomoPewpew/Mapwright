@@ -11,7 +11,7 @@ local mod = dmhub.GetModLoading()
 --------------------------------------------------------------------------------
 
 local BRIDGE_URL = "http://127.0.0.1:47800"
-local VERSION = "0.2.0"
+local VERSION = "0.4.1"
 
 local function Log(msg)
 	print("[Mapwright] " .. tostring(msg))
@@ -65,6 +65,8 @@ local function FloorInfo(f)
 		opacity = SafeGet(function() return f.opacity end),
 		hasCeiling = SafeGet(function() return f.hasCeiling end),
 		roof = SafeGet(function() return f.roof end),
+		ceiling = SafeGet(function() return f.ceiling end),
+		floorHeightInTiles = SafeGet(function() return f.floorHeightInTiles end),
 	}
 end
 
@@ -80,7 +82,10 @@ local function MapInfo(m, withFloors)
 	if withFloors then
 		local floors = {}
 		for _, f in ipairs(SafeGet(function() return m.floors end) or {}) do
-			floors[#floors + 1] = FloorInfo(f)
+			-- deleted floors linger in the list as invalid entries
+			if SafeGet(function() return f.valid end) ~= false then
+				floors[#floors + 1] = FloorInfo(f)
+			end
 		end
 		info.floors = floors
 	end
@@ -188,6 +193,48 @@ Handlers.change_map = function(args, reply)
 	end)
 end
 
+-- CreateFloor returns nothing, so find the new floor by diffing ids.
+Handlers.create_floor = function(args, reply)
+	local m = game.currentMap
+	if m == nil then error("no current map") end
+	local before = {}
+	for _, f in ipairs(m.floors) do before[f.floorid] = true end
+	if args.parentFloor then
+		m:CreateFloor { parentFloor = args.parentFloor }
+	else
+		m:CreateFloor()
+	end
+	-- Wait until the new floor is laid out (floorIndex >= 0): names set
+	-- earlier are overwritten by the default "Floor N".
+	local tries = 0
+	dmhub.ScheduleWhen(function()
+		tries = tries + 1
+		for _, f in ipairs(game.currentMap.floors) do
+			if not before[f.floorid] and (SafeGet(function() return f.floorIndex end) or -1) >= 0 then return true end
+		end
+		return tries > 600
+	end, function()
+		for _, f in ipairs(game.currentMap.floors) do
+			if not before[f.floorid] then
+				if args.name then f.description = args.name end
+				for k, v in pairs(args.properties or {}) do f[k] = v end
+				reply(true, FloorInfo(f))
+				return
+			end
+		end
+		reply(false, "the new floor did not appear")
+	end)
+end
+
+Handlers.delete_floor = function(args, reply)
+	if args.floorid == nil then error("floorid is required") end
+	if args.floorid == SafeGet(function() return game.currentFloorId end) then
+		error("switch to another floor before deleting the current one")
+	end
+	game.DeleteFloor(args.floorid)
+	reply(true, { deleted = args.floorid })
+end
+
 Handlers.set_floor_properties = function(args, reply)
 	local f = ResolveFloor(args)
 	for k, v in pairs(args.properties or {}) do
@@ -269,7 +316,12 @@ Handlers.draw_geometry = function(args, reply)
 	end
 	if op.points == nil or #op.points == 0 then error("points is required") end
 	local result = f:ExecutePolygonOperation(op)
-	reply(true, { floorid = f.floorid, result = result })
+	if op.erase then
+		-- Erases apply asynchronously: a paint sent straight after can be swallowed.
+		dmhub.Schedule(0.4, function() reply(true, { floorid = f.floorid, result = result }) end)
+	else
+		reply(true, { floorid = f.floorid, result = result })
+	end
 end
 
 Handlers.change_elevation = function(args, reply)
@@ -340,12 +392,14 @@ Handlers.list_map_objects = function(args, reply)
 	local out, total = {}, 0
 	local limit = args.limit or 200
 	for _, o in pairs(f.objects or {}) do
+		if SafeGet(function() return o.valid end) == false then goto continue end -- deleted, still listed
 		local x, y = SafeGet(function() return o.x end), SafeGet(function() return o.y end)
 		local inRect = r == nil or (x ~= nil and x >= r.x1 and x <= r.x2 and y >= r.y1 and y <= r.y2)
 		if inRect and Matches(SafeGet(function() return o.description end), args.query) then
 			total = total + 1
 			if #out < limit then out[#out + 1] = ObjectInfo(o) end
 		end
+		::continue::
 	end
 	reply(true, { floorid = f.floorid, total = total, items = out })
 end
@@ -718,6 +772,142 @@ end
 Handlers.create_object_folder = function(args, reply)
 	local id = assets:UploadNewObjectFolder { description = args.name or "New Folder", parentFolder = args.parentFolder }
 	reply(true, { id = id })
+end
+
+--------------------------------------------------------------------------------
+-- Lighting. gametime = days (integer part) + time of day (fraction, 0.5 = noon).
+-- ambientlight / undergroundillumination are game-wide; indoor/outdoor
+-- lighting colours are stored per map.
+--------------------------------------------------------------------------------
+
+local function ColorToTable(c)
+	if c == nil then return nil end
+	return SafeGet(function() return { r = c.r, g = c.g, b = c.b } end)
+end
+
+local function LightingState()
+	local gt = tonumber(SafeGet(function() return dmhub.GetSettingValue("gametime") end)) or 0
+	return {
+		gametime = gt,
+		timeOfDayHours = (gt - math.floor(gt)) * 24,
+		ambientLight = SafeGet(function() return dmhub.GetSettingValue("ambientlight") end),
+		undergroundIllumination = SafeGet(function() return dmhub.GetSettingValue("undergroundillumination") end),
+		indoorColor = ColorToTable(SafeGet(function() return dmhub.GetSettingValue("indoorlighting") end)),
+		outdoorColor = ColorToTable(SafeGet(function() return dmhub.GetSettingValue("outdoorlighting") end)),
+	}
+end
+
+Handlers.lighting = function(args, reply)
+	if args.timeOfDayHours ~= nil then
+		local gt = tonumber(SafeGet(function() return dmhub.GetSettingValue("gametime") end)) or 0
+		dmhub.SetSettingValue("gametime", math.floor(gt) + (args.timeOfDayHours % 24) / 24)
+		dmhub.SetSettingValue("gametimebasis", dmhub.serverTime)
+	end
+	if args.ambientLight ~= nil then dmhub.SetSettingValue("ambientlight", args.ambientLight) end
+	if args.undergroundIllumination ~= nil then
+		dmhub.SetSettingValue("undergroundillumination", args.undergroundIllumination)
+	end
+	if args.indoorColor ~= nil then dmhub.SetSettingValue("indoorlighting", ToEngineValue(args.indoorColor)) end
+	if args.outdoorColor ~= nil then dmhub.SetSettingValue("outdoorlighting", ToEngineValue(args.outdoorColor)) end
+	dmhub.Schedule(0.3, function() reply(true, LightingState()) end)
+end
+
+--------------------------------------------------------------------------------
+-- Markup zones (Draw Steel terrain rules: difficult terrain, water, ...)
+-- Records follow the engine's Map Markup panel (MapMarkupZoneStorage).
+--------------------------------------------------------------------------------
+
+local function ZoneTypes()
+	return dmhub.GetTable("environmentalKeywords") or {}
+end
+
+local function KwField(k, f)
+	local ok, v = pcall(function() return k[f] end)
+	if ok then return v end
+	return nil
+end
+
+local function ResolveZoneType(idOrName)
+	local t = ZoneTypes()
+	if t[idOrName] ~= nil then return idOrName, t[idOrName] end
+	local lower = string.lower(tostring(idOrName))
+	for id, k in pairs(t) do
+		if string.lower(tostring(KwField(k, "name"))) == lower then return id, k end
+	end
+	error("unknown zone type " .. tostring(idOrName) .. " (see list_zone_types)")
+end
+
+Handlers.list_zone_types = function(args, reply)
+	local out = {}
+	for id, k in pairs(ZoneTypes()) do
+		out[#out + 1] = {
+			id = id,
+			name = KwField(k, "name"),
+			description = KwField(k, "description"),
+			difficultTerrain = KwField(k, "difficultTerrain") == true,
+			water = KwField(k, "water") == true,
+			concealment = KwField(k, "concealment") == true,
+		}
+	end
+	table.sort(out, function(a, b) return tostring(a.name) < tostring(b.name) end)
+	reply(true, out)
+end
+
+Handlers.list_zones = function(args, reply)
+	local f = ResolveFloor(args)
+	local out = {}
+	for id, rec in pairs(SafeGet(function() return f.markupZones end) or {}) do
+		out[#out + 1] = {
+			id = id, name = rec.name, keyword = rec.keyword, keywordName = rec.keywordName,
+			tiles = rec.locs and #rec.locs or 0, playerVisible = rec.playerVisible, height = rec.height,
+			locs = args.withTiles and rec.locs or nil,
+		}
+	end
+	reply(true, { floorid = f.floorid, zones = out })
+end
+
+Handlers.set_zone = function(args, reply)
+	local f = ResolveFloor(args)
+	if SafeGet(function() return f.supportsMarkupZones end) ~= true then
+		error("this engine build has no markup zone storage")
+	end
+	local kwid, kw = ResolveZoneType(args.zoneType)
+	local locs = {}
+	for _, l in ipairs(args.locs or {}) do locs[#locs + 1] = { x = l[1], y = l[2] } end
+	local kwName = KwField(kw, "name") or "Zone"
+	local record = {
+		name = args.name or kwName,
+		keyword = kwid,
+		keywordName = kwName,
+		locs = locs,
+		altitude = args.altitude or 0,
+		playerVisible = args.playerVisible ~= false,
+		pattern = { color = args.color or "#4aa3ff", angle = args.angle or 45 },
+		ord = args.ord or 0,
+		height = args.height,
+	}
+	local zoneid = args.zoneid or dmhub.GenerateGuid()
+	f:SetMarkupZone(zoneid, record)
+	reply(true, { floorid = f.floorid, zoneid = zoneid, zoneType = kwName, tiles = #locs })
+end
+
+Handlers.remove_zone = function(args, reply)
+	local f = ResolveFloor(args)
+	f:RemoveMarkupZone(args.zoneid)
+	reply(true, { removed = args.zoneid })
+end
+
+Handlers.tile_rules = function(args, reply)
+	local out = {}
+	for _, p in ipairs(args.points or {}) do
+		local loc = core.Loc { x = p[1], y = p[2] }
+		out[#out + 1] = {
+			x = p[1], y = p[2],
+			difficult = SafeGet(function() return dmhub.IsLocDifficultTerrain(loc) end),
+			rules = SafeGet(function() return dmhub.GetTileRulesAtLoc(loc) end),
+		}
+	end
+	reply(true, out)
 end
 
 -- Escape hatch: run a Lua chunk and return its result.

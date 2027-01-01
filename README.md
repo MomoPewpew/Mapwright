@@ -51,13 +51,19 @@ on both sides).
 | State | `get_state`, `list_maps`, `create_map`, `change_map` |
 | Asset search | `list_assets` (floors, walls, objects, terrain, tilesheets, biomes, brushes) |
 | Geometry | `build_room`, `paint_floor`, `draw_walls`, `add_door`, `erase`, `draw_geometry_raw` |
+| Generation | `build_dungeon` (rooms plus connections: straight or L corridors that avoid other rooms, doors cut and placed) |
+| Floors | `create_floor`, `set_floor_properties`, `delete_floor` |
+| Lighting | `set_lighting` (time of day, ambient light, indoor/outdoor colours, underground illumination) |
+| Zones | `list_zone_types`, `add_zone`, `list_zones`, `remove_zone`, `check_tiles` (difficult terrain, water, concealment...) |
 | Terrain | `set_elevation`, `sample_altitude`, `fill_terrain` |
-| Props | `place_objects`, `list_map_objects`, `update_objects`, `delete_objects` |
+| Props | `place_objects`, `list_map_objects`, `update_objects`, `delete_objects`, `undo_placement` |
 | Asset library | `get_asset`, `update_asset`, `duplicate_asset`, `create_asset` (from an image), `delete_asset`, `list_object_folders`, `create_object_folder` |
 | Seeing | `screenshot`, `frame_view` |
 | Other | `undo`, `redo`, `run_lua` (escape hatch), `lua_docs` |
 
-Coordinates are map tiles; **x grows east, y grows north** (up on screen).
+Coordinates are map tiles; **x grows east, y grows north** (up on screen). Integers are **grid
+lines**: tile (x, y) spans x..x+1 and y..y+1, so a room from (0,0) to (6,4) is 6×4 tiles with its
+walls on the grid. (Codex itself puts tile centres on integers; the server converts by 0.5.)
 
 ### Screenshots
 
@@ -65,8 +71,8 @@ Coordinates are map tiles; **x grows east, y grows north** (up on screen).
   cropped to any tile rectangle, optionally with a labelled tile grid so the agent can read
   coordinates off the image.
 - `mode="view"`: the live Codex frame as the user sees it (UI, grid, tokens, door icons) from
-  `dmhub.RecordScreenFrames`. This works even when the window is covered, but **only in tabletop
-  mode**.
+  `dmhub.RecordScreenFrames`, with the same optional tile grid. This works even when the window is
+  covered, but **only in tabletop mode**.
 
 ## Findings and gotchas
 
@@ -74,7 +80,17 @@ Coordinates are map tiles; **x grows east, y grows north** (up on screen).
   does not.
 - Many wall types are *invisible* markup walls (rules only, no art). Use
   `list_assets kind=walls visible_only=true` for walls that draw.
-- The preview image covers the map bounds shifted by -0.5 tile (`PREVIEW_OFFSET`).
+- Codex world coordinates put tile centres on integers. The preview image runs from the centre of
+  the first tile to the centre of the last, i.e. the map bounds shrunk by half a tile on every side.
+- `ExecutePolygonOperation` with `erase` does nothing unless `walls` and/or `floor` is set, and the
+  erase lands asynchronously: a paint sent straight after it can be swallowed (the mod waits 0.4 s).
+- Object spawns are not in the engine undo stack; `undo_placement` removes the props from recent
+  `place_objects` calls instead.
+- New floors: `CreateFloor` returns nothing. Find the new floor by diffing ids, and wait until its
+  `floorIndex >= 0` before renaming it, or the default name overwrites yours. Deleted floors and
+  objects linger in lists with `valid == false`.
+- Zones (`SetMarkupZone`) use the keywords in `dmhub.GetTable("environmentalKeywords")`; their
+  stripes only show while Codex's markup overlay is on. `dmhub.IsLocDifficultTerrain` checks the rules.
 - Placed props need a moment to load before a map render includes them (the mod waits 0.75 s).
 - Engine undo covers geometry and elevation, not object placement. Remove props with
   `delete_objects`. Undo also has to wait ~0.3 s after an edit, or it hits the previous entry.
@@ -90,13 +106,16 @@ Coordinates are map tiles; **x grows east, y grows north** (up on screen).
 
 - [x] **Asset editing**: create (from an image file), duplicate, edit and delete library assets:
       objects (including components such as Light), walls and floor/terrain tilesheets.
-- [ ] Higher-level generation: a dungeon from a room list, corridor routing between doors,
-      furnishing rooms (props along walls, tables with chairs).
-- [ ] Lighting and time of day: ambient light and darkness, placing light sources by intent.
-- [ ] Draw Steel markup zones: difficult terrain, water, concealment (`MapFloorLua:SetMarkupZone`).
-- [ ] Multi-floor tools: create, rename and delete floors, roofs and ceilings, and stairs between floors.
-- [ ] A tile-grid overlay for `view` screenshots (map camera bounds onto the captured frame).
-- [ ] Undo for prop placement (a Mapwright-side journal of placed ids).
+- [x] A dungeon from a room list with corridor routing (`build_dungeon`).
+- [ ] Furnishing helpers: props along walls, tables with chairs, scatter within a room.
+- [x] Lighting and time of day (`set_lighting`).
+- [ ] Place light sources by intent ("light this room").
+- [x] Draw Steel markup zones: difficult terrain, water, concealment.
+- [x] Create, rename and delete floors.
+- [ ] Roofs and ceilings, stairs and links between floors.
+- [x] A tile-grid overlay for `view` screenshots.
+- [x] Undo for prop placement (`undo_placement`, a journal of placed ids).
+- [ ] Smarter corridors: doglegs and routing around rooms when neither L shape is free.
 
 ## Debugging
 
