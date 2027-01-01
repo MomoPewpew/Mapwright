@@ -84,6 +84,15 @@ walls on the grid. (Codex itself puts tile centres on integers; the server conve
   the first tile to the centre of the last, i.e. the map bounds shrunk by half a tile on every side.
 - `ExecutePolygonOperation` with `erase` does nothing unless `walls` and/or `floor` is set, and the
   erase lands asynchronously: a paint sent straight after it can be swallowed (the mod waits 0.4 s).
+- **Never leave an op with `floor=true` and no `tileid`.** `floor` and `closed` default to true, and
+  Codex applies every such op as a floor op, which calls `polygons.ContainsKey(op.tileid)`. A null
+  tileid throws `ArgumentNullException` on every later floor rebuild, and every door toggle triggers
+  one. Ops can't be deleted from Lua, so a map with such an op has to be rebuilt. Mapwright now sends
+  `floor=false` on ops that draw no floor, and gives floor erases a real tileid (an erase clears
+  every tilesheet, its own included).
+- Door art is drawn in a fixed orientation whatever the path direction: the art's left end lands at
+  the lower x (or y) end. For double doors, use a mirrored copy of the art on one leaf so the handles
+  meet in the middle.
 - Object spawns are not in the engine undo stack; `undo_placement` removes the props from recent
   `place_objects` calls instead.
 - New floors: `CreateFloor` returns nothing. Find the new floor by diffing ids, and wait until its

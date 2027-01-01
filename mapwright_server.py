@@ -94,6 +94,8 @@ class Bridge:
 
     # ---- called by the MCP tools ----
     def call(self, cmd: str, args: dict | None = None, timeout: float = 30) -> Any:
+        if cmd == "draw_geometry" and args is not None:
+            args = _guard_floor_op(args)
         if self.start_error:
             raise RuntimeError(f"bridge not running: {self.start_error}")
         if not self.connected():
@@ -563,6 +565,27 @@ def build_room(
     return dumps(results)
 
 
+def _guard_floor_op(args: dict) -> dict:
+    """Codex applies every op with floor=true and closed=true (both default to true) as a floor op,
+    and its floor code does polygons.ContainsKey(op.tileid): with no tileid that throws a null-key
+    exception every time the floor is rebuilt, e.g. on every door toggle, forever, because ops cannot
+    be deleted. So: ops that draw no floor say floor=false, and floor erases carry a real tileid (an
+    erase clears every tilesheet, its own included)."""
+    args = dict(args)
+    if args.get("tileid") or args.get("solid"):
+        return args
+    if args.get("erase") and args.get("floor", True) and args.get("closed", True):
+        res = BRIDGE.call("list_assets", {"kind": "floors", "query": None, "limit": 1, "visibleOnly": False})
+        items = (res or {}).get("items") or []
+        if not items:
+            raise ToolError("a floor erase needs a floor tilesheet id and the library has none")
+        args["tileid"] = items[0]["id"]
+        args["floor"] = True
+    else:
+        args["floor"] = False
+    return args
+
+
 @mcp.tool(structured_output=False)
 def erase(
     polygon: list[Point],
@@ -581,6 +604,8 @@ def erase(
     else:  # "all": the engine erases nothing unless walls/floor are named
         args["walls"] = True
         args["floor"] = True
+    if what in ("walls", "invisible_walls"):
+        args["floor"] = False
     return dumps(BRIDGE.call("draw_geometry", args))
 
 
