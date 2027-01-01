@@ -112,7 +112,9 @@ walls on the grid. (Codex itself puts tile centres on integers; the server conve
   looks patchy for large textures; `randomOrientation=false` stops cells being rotated. `scale`
   works in powers of two (each step doubles or halves the texture's size on the map).
 - Openable doors can be made from door art: pad it to a wall strip (e.g. 256×128 px for a
-  2-tile door) and create it as a wall with `openable: true`.
+  2-tile door) and create it as a wall with `openable: true`. It also needs `openSound` and
+  `closeSound`: without them Codex throws a null-key exception on every toggle, so Mapwright copies
+  them from an existing door wall type when they're missing.
 - `measure_objects` spawns at most 4 props at a time; larger batches starve the art loader and
   every measurement times out.
 - `UploadNewObjectFolder` returns no id; `create_object_folder` finds the new folder by diffing

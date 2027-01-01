@@ -1443,6 +1443,34 @@ def get_asset(kind: AssetKind, asset_id: str) -> str:
     return dumps(BRIDGE.call("asset_get", {"kind": kind, "id": asset_id}))
 
 
+DOOR_FIELDS = ("openSound", "closeSound")
+
+
+def _with_door_defaults(kind: str, props: dict | None) -> dict | None:
+    """A wall made openable without open/close sounds makes Codex throw (a null dictionary key in
+    TerrainLayerInfo.ApplyFloorOperation) every time the door is toggled. Copy the sounds from an
+    existing door wall type unless they were given."""
+    if kind != "wall" or not props or not props.get("openable"):
+        return props
+    if all(props.get(k) for k in DOOR_FIELDS):
+        return props
+    res = BRIDGE.call("list_assets", {"kind": "walls", "query": None, "limit": 500, "visibleOnly": False})
+    for item in (res or {}).get("items", []):
+        if not item.get("door"):
+            continue
+        src = (BRIDGE.call("asset_get", {"kind": "wall", "id": item["id"]}) or {}).get("properties", {})
+        if all(src.get(k) for k in DOOR_FIELDS):
+            props = dict(props)
+            for k in DOOR_FIELDS:
+                if not props.get(k):
+                    props[k] = src[k]
+            props.setdefault("rubbleKeyword", "")
+            props.setdefault("rubbleTerrainId", "")
+            return props
+    raise ToolError("no door wall type with open/close sounds to copy from; pass openSound and closeSound "
+                    "(audio asset ids) in properties")
+
+
 @mcp.tool(structured_output=False)
 def update_asset(
     kind: AssetKind,
@@ -1459,6 +1487,7 @@ def update_asset(
     randomOrientation...). Colors are {r,g,b,a} in 0-1.
     Objects only: components = {"<component key or name>": {prop: value}} e.g. {"Light": {"radius": 8}};
     add_components by component name; remove_components by key."""
+    properties = _with_door_defaults(kind, properties)
     return dumps(BRIDGE.call("asset_update", {
         "kind": kind, "id": asset_id, "properties": properties, "components": components,
         "addComponents": add_components, "removeComponents": remove_components,
@@ -1512,6 +1541,7 @@ def create_asset(
                          + ("" if floor else " and square for terrain"))
     props = dict(properties or {})
     props["description"] = name
+    props = _with_door_defaults(kind, props)
     return dumps(BRIDGE.call("asset_create", {
         "kind": kind, "path": linux_to_win(p), "floor": floor, "properties": props,
         "components": components, "folder": folder,
