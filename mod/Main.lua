@@ -11,7 +11,7 @@ local mod = dmhub.GetModLoading()
 --------------------------------------------------------------------------------
 
 local BRIDGE_URL = "http://127.0.0.1:47800"
-local VERSION = "0.1.2"
+local VERSION = "0.2.0"
 
 local function Log(msg)
 	print("[Mapwright] " .. tostring(msg))
@@ -451,6 +451,273 @@ end
 
 Handlers.redo = function(args, reply)
 	StepUndo(dmhub.Redo, args.count or 1, reply)
+end
+
+--------------------------------------------------------------------------------
+-- Asset library: read, edit, duplicate, create, delete
+-- kinds: "object" (assets:GetObjectNode), "wall" (assets.walls),
+--        "tilesheet" (assets.tilesheets: floors and terrain)
+--------------------------------------------------------------------------------
+
+local WALL_PROPS = { "description", "hidden", "imageid", "width", "height", "scale", "cornerSize",
+	"shadowMask", "tint", "hueshift", "saturation", "brightness", "contrast", "invisible", "openable",
+	"openSound", "closeSound", "markupColor", "visionOneWay", "visionWidth", "movementOneWay",
+	"occludesVision", "occludesLight", "renderParallax", "blocksMovement", "blocksForcedMovement",
+	"blocksFlying", "cover", "soundOcclusion", "wallHeight", "shadowDistortion", "taper", "parallax",
+	"shadowGlowThickness", "climbable", "solidity", "breakStamina", "rubbleKeyword", "rubbleTerrainId",
+	"breakSound", "replacementWallId" }
+local TILE_PROPS = { "description", "hidden", "imageid", "width", "height", "oneLargeTile",
+	"randomOrientation", "useAlphaThreshold", "distortion", "distortx", "distorty", "distortTime",
+	"distortWave", "movement", "movex", "movey", "layer", "effectLayer", "isfloor", "iseffect",
+	"isterrain", "scale", "hueshift", "saturation", "brightness", "contrast" }
+local OBJECT_PROPS = { "description", "hidden", "imageId", "parentFolder", "keywords", "scale",
+	"hue", "brightness", "saturation", "previewType", "artist", "ord" }
+
+local function GetAsset(kind, id)
+	local a
+	if kind == "object" then
+		a = assets:GetObjectNode(id)
+	elseif kind == "wall" then
+		a = assets.walls[id]
+	elseif kind == "tilesheet" then
+		a = assets.tilesheets[id]
+	else
+		error("unknown asset kind " .. tostring(kind) .. " (object, wall, tilesheet)")
+	end
+	return a
+end
+
+local function RequireAsset(kind, id)
+	local a = GetAsset(kind, id)
+	if a == nil then error("no " .. tostring(kind) .. " asset with id " .. tostring(id)) end
+	return a
+end
+
+-- JSON can't carry userdata: turn {r,g,b[,a]} tables into colors.
+local function ToEngineValue(v)
+	if type(v) == "table" and v.r ~= nil and v.g ~= nil and v.b ~= nil then
+		return core.Color { r = v.r, g = v.g, b = v.b, a = v.a or 1 }
+	end
+	return v
+end
+
+local function ReadProps(a, list)
+	local out = {}
+	for _, k in ipairs(list) do
+		local v = SafeGet(function() return a[k] end)
+		if type(v) == "userdata" then
+			local s = SafeGet(function() return { r = v.r, g = v.g, b = v.b, a = v.a } end)
+			v = (s and s.r ~= nil) and s or tostring(v)
+		end
+		out[k] = v
+	end
+	return out
+end
+
+local function DescribeAsset(kind, id, a)
+	local info = { kind = kind, id = id }
+	if kind == "object" then
+		info.properties = ReadProps(a, OBJECT_PROPS)
+		local comps = {}
+		for key, c in pairs(SafeGet(function() return a.components end) or {}) do
+			comps[key] = { name = SafeGet(function() return c.name end), properties = SafeGet(function() return a:ComponentToJson(key) end) }
+		end
+		info.components = comps
+	elseif kind == "wall" then
+		info.properties = ReadProps(a, WALL_PROPS)
+	else
+		info.properties = ReadProps(a, TILE_PROPS)
+	end
+	return info
+end
+
+-- Apply properties (and for objects: component edits) then upload.
+local function ApplyAssetEdits(kind, a, args)
+	local errors = {}
+	if kind == "object" and args.properties and args.properties.scale ~= nil then
+		-- An object's scale lives in its CORE component; the node field only mirrors it.
+		args.components = args.components or {}
+		args.components.CORE = args.components.CORE or {}
+		if args.components.CORE.scale == nil then args.components.CORE.scale = args.properties.scale end
+		args.properties.scale = nil
+	end
+	for k, v in pairs(args.properties or {}) do
+		local ok, err = pcall(function() a[k] = ToEngineValue(v) end)
+		if not ok then errors[#errors + 1] = k .. ": " .. tostring(err) end
+	end
+	if kind == "object" then
+		for _, name in ipairs(args.addComponents or {}) do
+			local ok, err = pcall(function() a:AddComponent(name) end)
+			if not ok then errors[#errors + 1] = "add " .. name .. ": " .. tostring(err) end
+		end
+		for _, key in ipairs(args.removeComponents or {}) do
+			local ok, err = pcall(function() a:RemoveComponent(key) end)
+			if not ok then errors[#errors + 1] = "remove " .. key .. ": " .. tostring(err) end
+		end
+		for key, props in pairs(args.components or {}) do
+			local c = a.components[key]
+			if c == nil then
+				-- allow addressing a component by its display name ("Light")
+				for k2, c2 in pairs(a.components) do
+					if SafeGet(function() return c2.name end) == key then c = c2 end
+				end
+			end
+			if c == nil then
+				errors[#errors + 1] = "no component " .. key
+			else
+				for pk, pv in pairs(props) do
+					local ok, err = pcall(function() c:SetProperty(pk, ToEngineValue(pv)) end)
+					if not ok then errors[#errors + 1] = key .. "." .. pk .. ": " .. tostring(err) end
+				end
+			end
+		end
+	end
+	a:Upload()
+	if kind == "object" then
+		pcall(function() a:UpdateObjectInstances() end)
+	end
+	return errors
+end
+
+Handlers.asset_get = function(args, reply)
+	reply(true, DescribeAsset(args.kind, args.id, RequireAsset(args.kind, args.id)))
+end
+
+Handlers.asset_update = function(args, reply)
+	local a = RequireAsset(args.kind, args.id)
+	local errors = ApplyAssetEdits(args.kind, a, args)
+	local info = DescribeAsset(args.kind, args.id, a)
+	info.errors = errors
+	reply(true, info)
+end
+
+-- Reply once the new asset is visible locally, then apply edits.
+local function FinishNewAsset(kind, id, args, reply)
+	if id == nil then error("the engine did not return an id for the new " .. kind) end
+	local tries = 0
+	dmhub.ScheduleWhen(function()
+		tries = tries + 1
+		return GetAsset(kind, id) ~= nil or tries > 600
+	end, function()
+		local a = GetAsset(kind, id)
+		if a == nil then
+			reply(false, "new " .. kind .. " " .. id .. " did not appear")
+			return
+		end
+		local errors = ApplyAssetEdits(kind, a, args)
+		local info = DescribeAsset(kind, id, a)
+		info.errors = errors
+		reply(true, info)
+	end)
+end
+
+Handlers.asset_duplicate = function(args, reply)
+	local kind = args.kind
+	local src = RequireAsset(kind, args.id)
+	local newId
+	if kind == "object" then
+		-- ObjectNodeLua:Duplicate() returns no id, so copy it ourselves.
+		local comps = {}
+		for key, _ in pairs(src.components or {}) do
+			comps[key] = src:ComponentToJson(key)
+		end
+		newId = assets:UploadNewObject {
+			description = (args.properties and args.properties.description) or (tostring(src.description) .. " (copy)"),
+			imageId = src.imageId,
+			parentFolder = args.folder or src.parentFolder,
+			components = comps,
+		}
+	elseif kind == "wall" then
+		newId = assets:DuplicateWall(args.id)
+	else
+		newId = assets:DuplicateTilesheet(args.id)
+	end
+	if args.properties == nil then args.properties = {} end
+	if args.properties.description == nil then
+		args.properties.description = tostring(src.description) .. " (copy)"
+	end
+	FinishNewAsset(kind, newId, args, reply)
+end
+
+-- Create from a local image file (a path Codex can read, e.g. Z:\...).
+Handlers.asset_create = function(args, reply)
+	local kind = args.kind
+	local path = args.path
+	if path == nil then error("path is required") end
+	if args.properties == nil then args.properties = {} end
+	local failed = false
+	local function onError(msg)
+		if failed then return end
+		failed = true
+		reply(false, "create " .. kind .. " failed: " .. tostring(msg))
+	end
+
+	if kind == "tilesheet" then
+		local newId
+		newId = assets:CreateTilesheetFromFile {
+			floor = args.floor ~= false,
+			path = path,
+			error = onError,
+			upload = function(id)
+				if not failed then FinishNewAsset(kind, newId or id, args, reply) end
+			end,
+		}
+		if newId == nil and not failed then onError("engine returned nil (check dimensions: floors multiples of 128px, terrain square multiples of 128px)") end
+	elseif kind == "wall" then
+		local newId
+		newId = assets:CreateWallAssetFromFile {
+			path = path,
+			error = onError,
+			upload = function(id)
+				if not failed then FinishNewAsset(kind, newId or id, args, reply) end
+			end,
+		}
+		if newId == nil and not failed then onError("engine returned nil (wall textures must be multiples of 128px wide and 64px high)") end
+	elseif kind == "object" then
+		dmhub.Coroutine(function()
+			local importer = dmhub.CreateObjectImporter { paths = { path }, threshold = 0, breakup = false }
+			local waited = 0
+			while importer.percentComplete < 1 do
+				coroutine.yield(0.1)
+				waited = waited + 0.1
+				if waited > 60 then onError("import timed out") return end
+			end
+			local _ = importer.sizeInfo -- forces texture calculation, as the engine's importer does
+			importer:Upload {
+				folder = args.folder,
+				progress = function() end,
+				complete = function(guids)
+					if guids == nil or #guids == 0 then onError("importer returned no objects") return end
+					FinishNewAsset(kind, guids[1], args, reply)
+				end,
+				error = function(msg) onError(msg or "importer error") end,
+			}
+		end)
+	else
+		error("unknown asset kind " .. tostring(kind))
+	end
+end
+
+Handlers.asset_delete = function(args, reply)
+	local a = RequireAsset(args.kind, args.id)
+	a:Delete()
+	reply(true, { kind = args.kind, id = args.id, deleted = true })
+end
+
+Handlers.list_object_folders = function(args, reply)
+	local out = {}
+	for id, o in pairs(assets.allObjects) do
+		if SafeGet(function() return o.isfolder end) and Matches(o.description, args.query) then
+			out[#out + 1] = { id = id, name = o.description, parentFolder = SafeGet(function() return o.parentFolder end) }
+		end
+	end
+	table.sort(out, function(a, b) return tostring(a.name) < tostring(b.name) end)
+	reply(true, out)
+end
+
+Handlers.create_object_folder = function(args, reply)
+	local id = assets:UploadNewObjectFolder { description = args.name or "New Folder", parentFolder = args.parentFolder }
+	reply(true, { id = id })
 end
 
 -- Escape hatch: run a Lua chunk and return its result.

@@ -49,10 +49,11 @@ on both sides).
 | Area | Tools |
 |---|---|
 | State | `get_state`, `list_maps`, `create_map`, `change_map` |
-| Asset library | `list_assets` (floors, walls, objects, terrain, tilesheets, biomes, brushes) |
+| Asset search | `list_assets` (floors, walls, objects, terrain, tilesheets, biomes, brushes) |
 | Geometry | `build_room`, `paint_floor`, `draw_walls`, `add_door`, `erase`, `draw_geometry_raw` |
 | Terrain | `set_elevation`, `sample_altitude`, `fill_terrain` |
 | Props | `place_objects`, `list_map_objects`, `update_objects`, `delete_objects` |
+| Asset library | `get_asset`, `update_asset`, `duplicate_asset`, `create_asset` (from an image), `delete_asset`, `list_object_folders`, `create_object_folder` |
 | Seeing | `screenshot`, `frame_view` |
 | Other | `undo`, `redo`, `run_lua` (escape hatch), `lua_docs` |
 
@@ -79,11 +80,16 @@ Coordinates are map tiles; **x grows east, y grows north** (up on screen).
   `delete_objects`. Undo also has to wait ~0.3 s after an edit, or it hits the previous entry.
 - Prop art sits ~0.5 tile north of its x,y, and higher on raised ground.
 - `MapFloorLua`'s id field is `floorid`.
+- Asset editing: `ObjectNodeLua:Duplicate()` returns no id, so Mapwright copies objects with
+  `assets:UploadNewObject` instead. An object's scale lives in its CORE component. Walls are
+  recoloured with `tint` (it multiplies); their `hueshift` has no visible effect. Tilesheets respond
+  to `hueshift`. Image rules: walls need multiples of 128×64 px, floors multiples of 128 px,
+  terrain square multiples of 128 px. Objects are imported through `dmhub.CreateObjectImporter`.
 
 ## TODO
 
-- [ ] **Asset editing**: create, duplicate and edit library assets (objects, floor tilesheets, walls)
-      from images or from existing assets, including their properties and components.
+- [x] **Asset editing**: create (from an image file), duplicate, edit and delete library assets:
+      objects (including components such as Light), walls and floor/terrain tilesheets.
 - [ ] Higher-level generation: a dungeon from a room list, corridor routing between doors,
       furnishing rooms (props along walls, tables with chairs).
 - [ ] Lighting and time of day: ambient light and darkness, placing light sources by intent.

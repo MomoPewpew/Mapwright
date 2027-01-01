@@ -191,6 +191,17 @@ def win_to_linux(path: str) -> Path:
     return PROTON_PREFIX / f"drive_{drive}" / rest
 
 
+def linux_to_win(path: str | Path) -> str:
+    """A Linux path as Codex (under Proton) sees it: drive_c -> C:, else Z:."""
+    p = Path(path).expanduser().resolve()
+    drive_c = (PROTON_PREFIX / "drive_c").resolve()
+    try:
+        rel = p.relative_to(drive_c)
+        return "C:\\" + str(rel).replace("/", "\\")
+    except ValueError:
+        return "Z:" + str(p).replace("/", "\\")
+
+
 def flatten(points: list[list[float]]) -> list[float]:
     out: list[float] = []
     for p in points:
@@ -323,6 +334,9 @@ Workflow:
    coordinates (x labels in yellow along the top, y labels in cyan on the
    left); mode='view' grabs the live Codex screen (UI, grid, tokens) after
    framing the camera.
+5. Asset library: get_asset / update_asset / duplicate_asset / create_asset
+   (from an image file) / delete_asset for objects, walls and tilesheets.
+   Prefer duplicate_asset over editing shared assets in place.
 run_lua is an escape hatch; lua_docs searches the engine's Lua API docs.
 """
 
@@ -647,6 +661,111 @@ def screenshot(
         draw_grid(img, to_px, shown, label_every=1 if span <= 16 else (5 if span <= 80 else 10))
     info = {"mode": "map", "region": shown, "map_bounds": res["bounds"], "pixels_per_tile": round(scale_x, 1), "file": str(path)}
     return [dumps(info), encode(img, max_size)]
+
+
+AssetKind = Literal["object", "wall", "tilesheet"]
+
+
+@mcp.tool(structured_output=False)
+def get_asset(kind: AssetKind, asset_id: str) -> str:
+    """Read a library asset's editable properties. kind: object (props), wall, tilesheet (floors and
+    terrain). Objects also return their components with full property JSON (e.g. Light: radius,
+    intensity, color, flicker; CORE: pivot, height, hasShadow)."""
+    return dumps(BRIDGE.call("asset_get", {"kind": kind, "id": asset_id}))
+
+
+@mcp.tool(structured_output=False)
+def update_asset(
+    kind: AssetKind,
+    asset_id: str,
+    properties: dict | None = None,
+    components: dict | None = None,
+    add_components: list[str] | None = None,
+    remove_components: list[str] | None = None,
+) -> str:
+    """Edit a library asset in place and upload it (this changes it for every map in the game; prefer
+    duplicate_asset for variants). properties: asset fields from get_asset (e.g. description, scale;
+    walls: tint {r,g,b} recolours them, plus invisible, openable, blocksMovement, occludesVision, cover,
+    wallHeight...; tilesheets: hueshift, saturation and brightness as offsets from 0, scale,
+    randomOrientation...). Colors are {r,g,b,a} in 0-1.
+    Objects only: components = {"<component key or name>": {prop: value}} e.g. {"Light": {"radius": 8}};
+    add_components by component name; remove_components by key."""
+    return dumps(BRIDGE.call("asset_update", {
+        "kind": kind, "id": asset_id, "properties": properties, "components": components,
+        "addComponents": add_components, "removeComponents": remove_components,
+    }))
+
+
+@mcp.tool(structured_output=False)
+def duplicate_asset(
+    kind: AssetKind,
+    asset_id: str,
+    name: str | None = None,
+    properties: dict | None = None,
+    components: dict | None = None,
+    folder: str | None = None,
+) -> str:
+    """Copy a library asset (object, wall or tilesheet) and optionally edit the copy in the same call
+    (same fields as update_asset). name defaults to '<original> (copy)'. folder: object folder id.
+    Returns the new asset's id and properties."""
+    props = dict(properties or {})
+    if name:
+        props["description"] = name
+    return dumps(BRIDGE.call("asset_duplicate", {
+        "kind": kind, "id": asset_id, "properties": props, "components": components, "folder": folder,
+    }, timeout=60))
+
+
+@mcp.tool(structured_output=False)
+def create_asset(
+    kind: AssetKind,
+    image_path: str,
+    name: str,
+    floor: bool = True,
+    properties: dict | None = None,
+    components: dict | None = None,
+    folder: str | None = None,
+) -> str:
+    """Create a new library asset from a local image file (PNG/JPEG/WebP) and upload it.
+    kind='object': a prop (use transparency around it). kind='wall': a wall strip, width a multiple of
+    128px and height a multiple of 64px. kind='tilesheet': a seamless texture; floor=True for a
+    building floor (sides multiples of 128px), floor=False for terrain (square, multiple of 128px).
+    properties/components are applied after creation (same fields as update_asset)."""
+    p = Path(image_path).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"no such image: {p}")
+    with PILImage.open(p) as im:
+        w, h = im.size
+    if kind == "wall" and (w % 128 or h % 64):
+        raise ValueError(f"wall image is {w}x{h}; width must be a multiple of 128 and height of 64")
+    if kind == "tilesheet" and (w % 128 or h % 128 or (not floor and w != h)):
+        raise ValueError(f"tilesheet image is {w}x{h}; sides must be multiples of 128"
+                         + ("" if floor else " and square for terrain"))
+    props = dict(properties or {})
+    props["description"] = name
+    return dumps(BRIDGE.call("asset_create", {
+        "kind": kind, "path": linux_to_win(p), "floor": floor, "properties": props,
+        "components": components, "folder": folder,
+    }, timeout=180))
+
+
+@mcp.tool(structured_output=False)
+def delete_asset(kind: AssetKind, asset_id: str) -> str:
+    """Delete (hide) a library asset. Codex keeps hidden assets restorable, but maps that use it lose it:
+    only delete assets you created."""
+    return dumps(BRIDGE.call("asset_delete", {"kind": kind, "id": asset_id}))
+
+
+@mcp.tool(structured_output=False)
+def list_object_folders(query: str | None = None) -> str:
+    """List object library folders (id, name, parent) for organising created props."""
+    return dumps(BRIDGE.call("list_object_folders", {"query": query}))
+
+
+@mcp.tool(structured_output=False)
+def create_object_folder(name: str, parent_folder: str | None = None) -> str:
+    """Create an object library folder; returns its id."""
+    return dumps(BRIDGE.call("create_object_folder", {"name": name, "parentFolder": parent_folder}))
 
 
 @mcp.tool(structured_output=False)
