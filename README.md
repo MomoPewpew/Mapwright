@@ -52,7 +52,7 @@ on both sides).
 | Asset search | `list_assets` (floors, walls, objects, terrain, tilesheets, biomes, brushes) |
 | Geometry | `build_room`, `paint_floor`, `draw_walls`, `add_door`, `erase`, `draw_geometry_raw` |
 | Generation | `build_floorplan` (a whole floor plan from overlapping rectangles: one floor and outer wall outline, interior walls, doors cut in), `build_dungeon` (rooms plus connections: straight or L corridors, and routed ones with doglegs and detours when those don't fit or would cross another room; doors cut and placed) |
-| Floors and storeys | `create_floor` (new storeys go under the roof floor), `set_floor_properties` (incl. ceilings), `delete_floor`, `add_stairs` (Codex's markup stairs: tokens change floor at the top, the floor above gets a hole), `add_teleporter` (linked teleporters for ladders, trapdoors and portals, across floors or maps), `build_roof` (paints the building's footprint on the roof floor) |
+| Floors and storeys | `create_floor` (new storeys go under the roof floor), `set_floor_properties` (incl. ceilings), `delete_floor`, `add_stairs` (Codex's markup stairs: tokens change floor at the top, the floor above gets a hole; optional stairs art fitted over the flight), `add_teleporter` (linked teleporters for ladders, trapdoors and portals, across floors or maps), `build_roof` (paints the building's footprint on the roof floor) |
 | Lighting | `set_lighting` (time of day, ambient light, indoor/outdoor colours, underground illumination), `light_room` (wall, ceiling or floor lights for a room, spaced by their light radius, clear of doors and furniture) |
 | Zones | `list_zone_types`, `add_zone`, `list_zones`, `remove_zone`, `check_tiles` (difficult terrain, water, concealment...) |
 | Terrain | `set_elevation`, `sample_altitude`, `fill_terrain` |
@@ -142,7 +142,15 @@ walls on the grid. (Codex itself puts tile centres on integers; the server conve
   `dmhub.DebugStairways(loc)` describes them.
 - Floors are reordered by assigning a reordered list to `map.floors`, as the floors panel does. The
   list must leave out deleted floors (`valid == false`), or the assignment is silently ignored.
-- Wall art draws over props: a thin prop set flush against a thick stone wall can vanish under it.
+- Wall art draws over props and reaches a little into the room, so a thin prop flush with a thick
+  wall can vanish under it (`furnish_room(wall_gap=...)`).
+- Map renders draw a storey that lies under another one with parallax: its props and walls appear
+  shifted (about 0.45 tiles north in the lab), and the upper storey's walls draw over it. Judge
+  positions there from `list_map_objects` or from a render of the upper floor, not from the
+  lower floor's picture.
+- Top-down stairs art doesn't show reliably which end is the top, so `add_stairs` takes `art_up`
+  (the art's climbing direction at rotation 0). Stairs props with their own Stairway component get
+  it disabled, so only the markup stairs move tokens.
 
 ## TODO
 
@@ -159,8 +167,8 @@ walls on the grid. (Codex itself puts tile centres on integers; the server conve
 - [x] A tile-grid overlay for `view` screenshots.
 - [x] Undo for prop placement (`undo_placement`, a journal of placed ids).
 - [x] Smarter corridors: doglegs and routing around rooms when neither L shape is free.
-- [ ] Stairs art: fit a stairs prop over a flight from `add_stairs` automatically (it draws no art).
-- [ ] A fractional wall gap for wall-side props, so thin ones don't vanish under thick wall art.
+- [x] Stairs art: `add_stairs(art_asset_id=...)` fits a stairs prop over the flight.
+- [x] A fractional wall gap for wall-side props (`wall_gap` in `furnish_room`).
 
 ## Debugging
 

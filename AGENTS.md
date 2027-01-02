@@ -70,9 +70,12 @@ the user.
 - Furnishing groups (`place_group`, or `{"group": ...}` items in `furnish_room`) keep chairs
   around tables and nightstands beside beds when the room is rearranged. Library tables are about
   twice Dungeondraft scale, so give the group `table_scale`/`chair_scale` or it won't fit.
-- `create_floor` puts a new storey under the roof floor. `add_stairs` then connects it, but draws
-  no art: place a stairs prop over the flight yourself. Check a flight with
-  `dmhub.DebugStairways(core.Loc{x=..., y=...})` through `run_lua`: map renders don't show the hole.
+- `create_floor` puts a new storey under the roof floor. `add_stairs` then connects it; pass
+  `art_asset_id` for the look and check in a screenshot that the art climbs the right way (flip
+  `art_up` if not). Check a flight with `dmhub.DebugStairways(core.Loc{x=..., y=...})` through
+  `run_lua`: map renders don't show the hole.
+- A storey under another one renders with parallax (shifted, the upper walls drawn over it). Don't
+  "fix" positions there from the picture: I once mistook that shift for a placement bug.
 - For ladders, trapdoors and portals, use `add_teleporter` with one shared link name at each end.
 
 ## Floors and textures

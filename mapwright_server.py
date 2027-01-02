@@ -884,6 +884,8 @@ def add_stairs(
     cut_hole: bool = True,
     floor_id: str | None = None,
     up_floor_id: str | None = None,
+    art_asset_id: str | None = None,
+    art_up: Literal["north", "south", "east", "west"] = "north",
 ) -> str:
     """Connect two storeys with a staircase (Codex's markup stairs): tokens walking up the flight move
     to the floor above at its top edge, and the floor above gets a hole over the stairs' top
@@ -891,8 +893,12 @@ def add_stairs(
     toward side `up`, or a centerline `path` of [x, y] points from the bottom to the top with a
     `width` in tiles (even widths: run the path along grid lines; odd: through tile centres).
     floor_id is the lower storey (default: current). The stairs lead to up_floor_id, by default the
-    next storey up that is not a roof. This draws no art: place a stairs prop over the flight for the
-    look, and leave the floor above open (no floor tiles) where the flight arrives if cut_hole is off."""
+    next storey up that is not a roof. The markup itself draws nothing: art_asset_id (a stairs prop,
+    rectangle form only) is turned, scaled and centred over the flight. art_up: which way the top of
+    the stairs points in that art at rotation 0 (top-down stairs art doesn't show it reliably, so
+    check the result in a screenshot and flip it if needed). Art with its own Stairway component has
+    that disabled, so only the markup moves tokens. With cut_hole off, leave the floor above open
+    where the flight arrives."""
     lower = _storey_of(floor_id)
     if up_floor_id is None:
         above = [f for f in _floors() if f["floorIndex"] > lower["floorIndex"]]
@@ -925,7 +931,45 @@ def add_stairs(
     res["leadsTo"] = target_name
     res["path"] = path
     res["width"] = width
+    if art_asset_id:
+        if up is None:
+            raise ValueError("art_asset_id needs the rectangle form (x1, y1, x2, y2, up)")
+        obj = stairs_art(art_asset_id, (x1, y1, x2, y2), up, art_up)
+        placed = json.loads(place_objects([obj], floor_id=lower["id"]))
+        res["art"] = {k: obj[k] for k in ("x", "y", "rotation", "scale") if k in obj}
+        res["art"]["ids"] = [p.get("id") for p in placed.get("placed") or []]
     return dumps(res)
+
+
+DIR_ANGLE = {"north": 0, "west": 90, "south": 180, "east": 270}
+
+
+def fit_stairs_art(size: dict, rect: tuple, up: str, art_up: str) -> dict:
+    """Rotation, scale and centre that lay stairs art over a flight rectangle: the art's width
+    across the flight matches the flight's width, unless the art would then overrun the flight's
+    length by more than 10% (then its length matches). size: measure_sizes entry."""
+    x1, y1, x2, y2 = rect
+    rot = (DIR_ANGLE[up] - DIR_ANGLE[art_up]) % 360
+    along_art = size["h"] if art_up in ("north", "south") else size["w"]
+    across_art = size["w"] if art_up in ("north", "south") else size["h"]
+    flight_len = (y2 - y1) if up in ("north", "south") else (x2 - x1)
+    flight_w = (x2 - x1) if up in ("north", "south") else (y2 - y1)
+    k = flight_w / across_art
+    if along_art * k > flight_len * 1.1:
+        k = flight_len / along_art
+    return {"x": (x1 + x2) / 2, "y": (y1 + y2) / 2, "rotation": rot,
+            "scale": round(size["default_scale"] * k, 4)}
+
+
+def stairs_art(asset_id: str, rect: tuple, up: str, art_up: str) -> dict:
+    size = measure_sizes([asset_id]).get(asset_id, {})
+    if "w" not in size:
+        raise ValueError(f"could not measure the stairs art {asset_id}: {size}")
+    obj = {"asset_id": asset_id, **fit_stairs_art(size, rect, up, art_up)}
+    asset = BRIDGE.call("asset_get", {"kind": "object", "id": asset_id}) or {}
+    if any(c.get("name") == "Stairway" for c in (asset.get("components") or {}).values()):
+        obj["components"] = {"Stairway": {"disabled": True}}
+    return centre_to_pivot([obj])[0]
 
 
 @mcp.tool(structured_output=False)
@@ -1288,7 +1332,8 @@ def _footprint_of(size: float) -> int:
 
 
 def plan_furnishing(x1: int, y1: int, x2: int, y2: int, items: list[dict], doors: list[dict] | None = None,
-                    keep_clear: list[list[int]] | None = None, seed: int | None = None) -> dict:
+                    keep_clear: list[list[int]] | None = None, seed: int | None = None,
+                    wall_gap: float = 0) -> dict:
     """Pure planner behind furnish_room: returns {"objects": [...], "skipped": [...]}.
     Each item may carry "size": [w, h], the prop's real size in tiles (unrotated, scaled), which
     sets the default footprint and lets wall props sit flush against the wall."""
@@ -1395,14 +1440,15 @@ def plan_furnishing(x1: int, y1: int, x2: int, y2: int, items: list[dict], doors
                 depth = size[0] if side in ("east", "west") and not quarter or \
                     side in ("north", "south") and quarter else size[1]
                 depth = min(depth, h if side in ("north", "south") else w)
+                gap = inset + float(it.get("wall_gap", wall_gap))
                 if side == "north":
-                    cy = y2 - inset - depth / 2
+                    cy = y2 - gap - depth / 2
                 elif side == "south":
-                    cy = y1 + inset + depth / 2
+                    cy = y1 + gap + depth / 2
                 elif side == "west":
-                    cx = x1 + inset + depth / 2
+                    cx = x1 + gap + depth / 2
                 else:
-                    cx = x2 - inset - depth / 2
+                    cx = x2 - gap - depth / 2
             if it.get("members"):
                 objects.extend(expand_members(it["members"], cx, cy, rot))
                 continue
@@ -1510,6 +1556,7 @@ def furnish_room(
     doors: list[dict] | None = None,
     keep_clear: list[list[int]] | None = None,
     seed: int | None = None,
+    wall_gap: float = 0,
     dry_run: bool = False,
     floor_id: str | None = None,
 ) -> str:
@@ -1532,6 +1579,10 @@ def furnish_room(
     flush against the wall; a 90/270 rotation swaps the footprint.
     doors: same shape as build_room's doors; the 2 tiles in front of each (plus one each side) stay clear.
     keep_clear: extra [x,y] tiles to leave empty. seed makes scatter/random repeatable.
+    wall_gap: tiles (fractions allowed) between the wall line and props set against a wall. Wall art
+    is drawn over props and reaches a little into the room (more for thick walls, and under another
+    storey that storey's walls draw over the room too), so a thin prop flush with the wall can
+    vanish; an item's own "wall_gap" overrides this.
     dry_run returns the plan without placing. undo_placement removes the whole batch."""
     items = [dict(it) for it in items]
     for it in items:
@@ -1551,7 +1602,7 @@ def furnish_room(
         if "w" in sz:
             k = float(it["scale"]) / sz["default_scale"] if it.get("scale") else 1.0
             it["size"] = [sz["w"] * k, sz["h"] * k]
-    plan = plan_furnishing(x1, y1, x2, y2, items, doors, keep_clear, seed)
+    plan = plan_furnishing(x1, y1, x2, y2, items, doors, keep_clear, seed, wall_gap)
     centre_to_pivot(plan["objects"])
     if dry_run or not plan["objects"]:
         return dumps(plan)
