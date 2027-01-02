@@ -62,6 +62,19 @@ the user.
 - Keep the fighting space clear when a scene needs it: the courtroom centre stayed empty for a
   duel.
 
+## Storeys, stairs and lights
+
+- Furnish first, then `light_room`: it keeps lights off the furniture already in the room.
+  Ceiling lights get elevation 3; wall lights go by their mount, which `light_room` finds from the
+  art's pivot.
+- Furnishing groups (`place_group`, or `{"group": ...}` items in `furnish_room`) keep chairs
+  around tables and nightstands beside beds when the room is rearranged. Library tables are about
+  twice Dungeondraft scale, so give the group `table_scale`/`chair_scale` or it won't fit.
+- `create_floor` puts a new storey under the roof floor. `add_stairs` then connects it, but draws
+  no art: place a stairs prop over the flight yourself. Check a flight with
+  `dmhub.DebugStairways(core.Loc{x=..., y=...})` through `run_lua`: map renders don't show the hole.
+- For ladders, trapdoors and portals, use `add_teleporter` with one shared link name at each end.
+
 ## Floors and textures
 
 - For tilesheets made from big seamless textures, set `oneLargeTile=true` (otherwise Codex

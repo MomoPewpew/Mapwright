@@ -11,7 +11,7 @@ local mod = dmhub.GetModLoading()
 --------------------------------------------------------------------------------
 
 local BRIDGE_URL = "http://127.0.0.1:47800"
-local VERSION = "0.5.0"
+local VERSION = "0.6.0"
 
 local function Log(msg)
 	print("[Mapwright] " .. tostring(msg))
@@ -35,6 +35,14 @@ end
 --------------------------------------------------------------------------------
 -- Helpers
 --------------------------------------------------------------------------------
+
+-- JSON can't carry userdata: turn {r,g,b[,a]} tables into colors.
+local function ToEngineValue(v)
+	if type(v) == "table" and v.r ~= nil and v.g ~= nil and v.b ~= nil then
+		return core.Color { r = v.r, g = v.g, b = v.b, a = v.a or 1 }
+	end
+	return v
+end
 
 local function V4ToRect(v)
 	if v == nil then return nil end
@@ -115,7 +123,10 @@ end
 local function AreaSize(o)
 	local a = SafeGet(function() return o.area end)
 	if a == nil then return nil end
-	return { w = a.x2 - a.x1, h = a.y2 - a.y1 }
+	-- cx, cy: where the art's centre sits relative to the pivot (props with a pivot at an edge, such
+	-- as wall lamps, are not centred on their position).
+	local x, y = SafeGet(function() return o.x end) or 0, SafeGet(function() return o.y end) or 0
+	return { w = a.x2 - a.x1, h = a.y2 - a.y1, cx = (a.x1 + a.x2) / 2 - x, cy = (a.y1 + a.y2) / 2 - y }
 end
 
 local function ObjectInfo(o)
@@ -226,6 +237,22 @@ Handlers.create_floor = function(args, reply)
 			if not before[f.floorid] then
 				if args.name then f.description = args.name end
 				for k, v in pairs(args.properties or {}) do f[k] = v end
+				if args.belowFloor and not args.parentFloor then
+					-- New floors land on top; move it under the given floor (e.g. the roof), as the
+					-- floors panel does when a floor is dragged: reassign the reordered list.
+					-- (The list keeps deleted floors, valid == false; the setter ignores a list with them.)
+					local floors = {}
+					for _, g in ipairs(game.currentMap.floors) do
+						if g.valid and g.floorid ~= f.floorid then floors[#floors + 1] = g end
+					end
+					local to
+					for i, g in ipairs(floors) do
+						if g.floorid == args.belowFloor then to = i end
+					end
+					if to == nil then error("no floor " .. tostring(args.belowFloor) .. " to go below") end
+					table.insert(floors, to, f)
+					game.currentMap.floors = floors
+				end
 				reply(true, FloorInfo(f))
 				return
 			end
@@ -288,10 +315,10 @@ Handlers.list_assets = function(args, reply)
 		for id, o in pairs(assets.allObjects) do
 			if not SafeGet(function() return o.isfolder end) then
 				local comps = {}
-				for k, _ in pairs(SafeGet(function() return o.components end) or {}) do
-					if type(k) == "string" and k ~= "CORE" and string.sub(k, 1, 15) == "ObjectComponent" then
-						comps[#comps + 1] = string.sub(k, 16)
-					end
+				-- Component keys are class names or GUIDs; the display name ("Light") is what matters.
+				for k, c in pairs(SafeGet(function() return o.components end) or {}) do
+					local name = SafeGet(function() return c.name end)
+					if k ~= "CORE" and type(name) == "string" then comps[#comps + 1] = name end
 				end
 				local kw = KeywordsText(SafeGet(function() return o.keywords end))
 				add({ id = id, name = o.description, components = comps, keywords = kw },
@@ -376,9 +403,47 @@ Handlers.fill_terrain = function(args, reply)
 	reply(true, { terrainFill = SafeGet(function() return dmhub.currentTerrainFill end) })
 end
 
+-- Per-instance component edits: {componentName or key = {prop = value}}; "CORE" takes elevation.
+local function ApplyInstanceComponents(o, edits)
+	local errors = {}
+	for key, props in pairs(edits) do
+		local c = SafeGet(function() return o.components[key] end)
+		if c == nil then
+			for _, c2 in pairs(SafeGet(function() return o.components end) or {}) do
+				if SafeGet(function() return c2.name end) == key then c = c2 end
+			end
+		end
+		if c == nil then
+			errors[#errors + 1] = "no component " .. tostring(key)
+		else
+			local vals = {}
+			for pk, pv in pairs(props) do vals[pk] = ToEngineValue(pv) end
+			local ok, err = pcall(function() c:SetAndUploadProperties(vals) end)
+			if not ok then errors[#errors + 1] = tostring(key) .. ": " .. tostring(err) end
+		end
+	end
+	return errors
+end
+
+local function InstanceEdits(spec)
+	local edits = nil
+	for key, props in pairs(spec.components or {}) do
+		edits = edits or {}
+		edits[key] = props
+	end
+	if spec.elevation ~= nil then
+		edits = edits or {}
+		edits.CORE = edits.CORE or {}
+		edits.CORE.elevation = "elevation"
+		edits.CORE.elevationAmount = spec.elevation
+	end
+	return edits
+end
+
 Handlers.place_objects = function(args, reply)
 	local f = ResolveFloor(args)
 	local placed = {}
+	local later = {}
 	for i, spec in ipairs(args.objects or {}) do
 		local inst = f:SpawnObjectLocal(spec.assetid, { posx = spec.x, posy = spec.y })
 		if inst == nil then
@@ -388,10 +453,29 @@ Handlers.place_objects = function(args, reply)
 			if spec.rotation ~= nil then inst.rotation = spec.rotation end
 			if spec.zorder ~= nil then inst.zorder = spec.zorder end
 			inst:Upload()
-			placed[#placed + 1] = ObjectInfo(inst)
+			local info = ObjectInfo(inst)
+			placed[#placed + 1] = info
+			local edits = InstanceEdits(spec)
+			if edits then later[#later + 1] = { id = inst.id, edits = edits, info = info } end
 		end
 	end
-	reply(true, { floorid = f.floorid, placed = placed })
+	if #later == 0 then
+		reply(true, { floorid = f.floorid, placed = placed })
+		return
+	end
+	-- Component edits made right after a spawn are lost (the spawn's own upload wins): wait.
+	dmhub.Schedule(1.0, function()
+		for _, l in ipairs(later) do
+			local o = f:GetObject(l.id)
+			if o == nil then
+				l.info.error = "placed, but not found again to set its components"
+			else
+				local errors = ApplyInstanceComponents(o, l.edits)
+				if #errors > 0 then l.info.componentErrors = errors end
+			end
+		end
+		reply(true, { floorid = f.floorid, placed = placed })
+	end)
 end
 
 Handlers.list_map_objects = function(args, reply)
@@ -424,7 +508,13 @@ Handlers.update_objects = function(args, reply)
 				if spec[k] ~= nil then o[k] = spec[k] end
 			end
 			o:Upload()
-			out[#out + 1] = ObjectInfo(o)
+			local info = ObjectInfo(o)
+			local edits = InstanceEdits(spec)
+			if edits then
+				local errors = ApplyInstanceComponents(o, edits)
+				if #errors > 0 then info.componentErrors = errors end
+			end
+			out[#out + 1] = info
 		end
 	end
 	reply(true, out)
@@ -456,6 +546,8 @@ Handlers.measure_objects = function(args, reply)
 		if o == nil then
 			out[id] = { error = "spawn failed" }
 		else
+			-- Some assets spawn turned (their CORE rotation); measure them unturned, as documented.
+			pcall(function() o.rotation = 0 end)
 			pending[#pending + 1] = { id = id, obj = o, scale = SafeGet(function() return o.scale end) }
 		end
 	end
@@ -598,14 +690,6 @@ local function RequireAsset(kind, id)
 	local a = GetAsset(kind, id)
 	if a == nil then error("no " .. tostring(kind) .. " asset with id " .. tostring(id)) end
 	return a
-end
-
--- JSON can't carry userdata: turn {r,g,b[,a]} tables into colors.
-local function ToEngineValue(v)
-	if type(v) == "table" and v.r ~= nil and v.g ~= nil and v.b ~= nil then
-		return core.Color { r = v.r, g = v.g, b = v.b, a = v.a or 1 }
-	end
-	return v
 end
 
 local function ReadProps(a, list)
@@ -910,11 +994,16 @@ Handlers.list_zones = function(args, reply)
 	local f = ResolveFloor(args)
 	local out = {}
 	for id, rec in pairs(SafeGet(function() return f.markupZones end) or {}) do
-		out[#out + 1] = {
-			id = id, name = rec.name, keyword = rec.keyword, keywordName = rec.keywordName,
-			tiles = rec.locs and #rec.locs or 0, playerVisible = rec.playerVisible, height = rec.height,
-			locs = args.withTiles and rec.locs or nil,
-		}
+		if type(rec) == "table" and rec.category == "stairs" then
+			out[#out + 1] = { id = id, category = "stairs", width = rec.width, points = rec.points,
+				cutHole = rec.cutHole ~= false, upFloor = rec.upFloor }
+		else
+			out[#out + 1] = {
+				id = id, name = rec.name, keyword = rec.keyword, keywordName = rec.keywordName,
+				tiles = rec.locs and #rec.locs or 0, playerVisible = rec.playerVisible, height = rec.height,
+				locs = args.withTiles and rec.locs or nil,
+			}
+		end
 	end
 	reply(true, { floorid = f.floorid, zones = out })
 end
@@ -942,6 +1031,49 @@ Handlers.set_zone = function(args, reply)
 	local zoneid = args.zoneid or dmhub.GenerateGuid()
 	f:SetMarkupZone(zoneid, record)
 	reply(true, { floorid = f.floorid, zoneid = zoneid, zoneType = kwName, tiles = #locs })
+end
+
+-- Markup stairs (the engine's MarkupStairs): a markupZones record on the floor the stairs start on,
+-- {category="stairs", width, points = centerline bottom->top in world coords, cutHole, ord, upFloor}.
+-- The engine derives the ramp, the top edge that moves tokens up a floor and the hole above.
+local function FloorRecord(f)
+	local parent = SafeGet(function() return f.parentFloor end)
+	if parent ~= nil and parent ~= "" then return game.GetFloor(parent) end
+	return f
+end
+
+local function FloorRecordAbove(f)
+	local floors = game.currentMap.floors
+	local index
+	for i, g in ipairs(floors) do
+		if g.floorid == f.floorid then index = i end
+	end
+	for i = (index or #floors) + 1, #floors do
+		local g = floors[i]
+		if g.parentFloor == nil or g.parentFloor == "" then return g end
+	end
+	return nil
+end
+
+Handlers.add_stairs = function(args, reply)
+	local f = FloorRecord(ResolveFloor(args))
+	local above = FloorRecordAbove(f)
+	if args.upFloor == nil and above == nil then
+		error("there is no floor above " .. tostring(f.description) .. ": stairs would lead nowhere (create_floor first)")
+	end
+	local ord = 0
+	for _, rec in pairs(SafeGet(function() return f.markupZones end) or {}) do
+		if type(rec) == "table" and rec.category == "stairs" then ord = math.max(ord, tonumber(rec.ord) or 0) end
+	end
+	local pts = {}
+	for i, v in ipairs(args.points) do pts[i] = v end
+	local id = args.id or dmhub.GenerateGuid()
+	f:SetMarkupZone(id, {
+		category = "stairs", width = args.width or 2, points = pts, cutHole = args.cutHole ~= false,
+		ord = ord + 1, upFloor = args.upFloor,
+	})
+	reply(true, { floorid = f.floorid, stairsid = id,
+		leadsTo = args.upFloor or (above and above.floorid), leadsToName = above and above.description })
 end
 
 Handlers.remove_zone = function(args, reply)

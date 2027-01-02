@@ -359,15 +359,18 @@ Workflow:
    visible walls for art; 'invisible' walls are rules-only barriers; 'door'
    walls are openable), 'objects' (props; components such as Light are listed),
    'terrain' (ground fills).
-3. Build with build_dungeon (several rooms plus corridors at once) or
-   build_room / paint_floor / draw_walls / add_door / erase / set_elevation.
-   Each drawing call is one undo step (undo).
+3. Build with build_floorplan (a whole floor from rectangles, walls traced),
+   build_dungeon (rooms plus routed corridors) or build_room / paint_floor /
+   draw_walls / add_door / set_elevation. Each drawing call is one undo step
+   (undo). Avoid erase on a real map: erases stay in the map for good.
    Furnish with furnish_room (props along walls, in corners, centred, in a
-   grid or scattered, kept out of doorways) or place_objects. Props are centred
-   on their x,y (drawn higher on raised ground); measure_objects gives their
-   real size, since names like '_2x1' are often wrong. Rotation is
-   counter-clockwise. Props are removed with undo_placement or delete_objects,
-   not undo.
+   grid or scattered, kept out of doorways; items may be furnishing groups
+   such as a table with chairs or a bed with nightstands, see place_group),
+   then light_room (wall, ceiling or floor lights, spaced by their radius),
+   or place_objects. measure_objects gives props' real size, since names like
+   '_2x1' are often wrong. Rotation is counter-clockwise. Hanging props get
+   "elevation". Props are removed with undo_placement or delete_objects, not
+   undo.
 4. Check your work with screenshot: mode='map' renders the map itself (lit, no
    UI, no tokens) cropped to a region, with grid=True overlaying tile
    coordinates (x labels in yellow along the top, y labels in cyan on the
@@ -375,7 +378,9 @@ Workflow:
    framing the camera.
 5. Rules and atmosphere: add_zone marks Draw Steel terrain (difficult
    terrain, water, lava, darkness...); set_lighting sets time of day and
-   light colours; create_floor / set_floor_properties for storeys.
+   light colours. Storeys: create_floor (goes under the roof floor),
+   add_stairs between storeys, add_teleporter for ladders and portals (any
+   floor or map), build_roof over a building, set_floor_properties.
 6. Asset library: get_asset / update_asset / duplicate_asset / create_asset
    (from an image file) / delete_asset for objects, walls and tilesheets.
    Prefer duplicate_asset over editing shared assets in place.
@@ -664,11 +669,14 @@ def fill_terrain(terrain_id: str | None) -> str:
 @mcp.tool(structured_output=False)
 def place_objects(objects: list[dict], floor_id: str | None = None) -> str:
     """Place props. objects: list of {"asset_id": str, "x": float, "y": float, "rotation"?: degrees (counter-clockwise),
-    "scale"?: float, "zorder"?: int}. x,y is where the prop's pivot goes: use a tile centre such as
-    (3.5, 2.5) for a 1x1 prop. Returns the new instance ids."""
+    "scale"?: float, "zorder"?: int, "elevation"?: tiles above the ground (hanging props such as
+    chandeliers: 3), "components"?: {component name: {property: value}} to set on this instance only
+    (e.g. {"Light": {"radius": 6}}, {"Teleporter": {"linkName": "cellar"}})}. x,y is where the prop's
+    pivot goes: use a tile centre such as (3.5, 2.5) for a 1x1 prop. Returns the new instance ids."""
     specs = [{
         "assetid": o.get("asset_id") or o.get("assetid"), "x": to_world(o["x"]), "y": to_world(o["y"]),
         "rotation": o.get("rotation"), "scale": o.get("scale"), "zorder": o.get("zorder"),
+        "elevation": o.get("elevation"), "components": o.get("components"),
     } for o in objects]
     res = BRIDGE.call("place_objects", {"objects": specs, "floorid": floor_id})
     objects_from_world(res.get("placed"))
@@ -695,7 +703,8 @@ def list_map_objects(
 
 @mcp.tool(structured_output=False)
 def update_objects(objects: list[dict], floor_id: str | None = None) -> str:
-    """Move/rotate/scale placed objects. objects: list of {"id": str, "x"?, "y"?, "rotation"?, "scale"?, "zorder"?}."""
+    """Move/rotate/scale placed objects. objects: list of {"id": str, "x"?, "y"?, "rotation"?, "scale"?, "zorder"?,
+    "elevation"?: tiles, "components"?: {component name: {property: value}}} (as for place_objects)."""
     specs = []
     for o in objects:
         o = dict(o)
@@ -818,11 +827,174 @@ def screenshot(
 
 # ---------------------------------------------------------------- floors
 @mcp.tool(structured_output=False)
-def create_floor(name: str, parent_floor_id: str | None = None, properties: dict | None = None) -> str:
+def create_floor(
+    name: str,
+    parent_floor_id: str | None = None,
+    properties: dict | None = None,
+    below_floor_id: str | None = None,
+    on_top: bool = False,
+) -> str:
     """Add a floor (storey) to the current map, or with parent_floor_id a layer inside that floor.
-    properties are floor fields (see set_floor_properties). Switch to it with change_map(map_id, floor_id)."""
+    A new storey goes directly under the map's roof floor (new maps come with one), so a building
+    reads ground floor, upper floors, roof; below_floor_id puts it under another floor instead, and
+    on_top=True above everything. properties are floor fields (see set_floor_properties).
+    Switch to it with change_map(map_id, floor_id). Connect storeys with add_stairs."""
+    below = None
+    if not parent_floor_id and not on_top:
+        below = below_floor_id
+        if below is None:
+            roofs = [f for f in _floors() if f.get("roof")]
+            below = roofs[-1]["id"] if roofs else None
     return dumps(BRIDGE.call("create_floor", {
-        "name": name, "parentFloor": parent_floor_id, "properties": properties}, timeout=60))
+        "name": name, "parentFloor": parent_floor_id, "properties": properties, "belowFloor": below},
+        timeout=60))
+
+
+def _floors() -> list[dict]:
+    """The current map's storeys (not layers), bottom to top."""
+    st = BRIDGE.call("get_state")
+    floors = ((st or {}).get("currentMap") or {}).get("floors") or []
+    return sorted([f for f in floors if f.get("isPrimaryLayer") and (f.get("floorIndex") or 0) >= 0],
+                  key=lambda f: f["floorIndex"])
+
+
+def _current_floor_id() -> str | None:
+    return (BRIDGE.call("get_state") or {}).get("currentFloorId")
+
+
+def _storey_of(floor_id: str | None) -> dict:
+    """The storey a floor or layer id belongs to (the current floor when None)."""
+    st = BRIDGE.call("get_state") or {}
+    fid = floor_id or st.get("currentFloorId")
+    allf = ((st.get("currentMap") or {}).get("floors")) or []
+    f = next((f for f in allf if f["id"] == fid), None)
+    if f is None:
+        raise ValueError(f"no floor {fid} on the current map")
+    if not f.get("isPrimaryLayer") and f.get("parentFloor"):
+        f = next((g for g in allf if g["id"] == f["parentFloor"]), f)
+    return f
+
+
+@mcp.tool(structured_output=False)
+def add_stairs(
+    x1: float | None = None, y1: float | None = None, x2: float | None = None, y2: float | None = None,
+    up: Literal["north", "south", "east", "west"] | None = None,
+    path: list[Point] | None = None,
+    width: float | None = None,
+    cut_hole: bool = True,
+    floor_id: str | None = None,
+    up_floor_id: str | None = None,
+) -> str:
+    """Connect two storeys with a staircase (Codex's markup stairs): tokens walking up the flight move
+    to the floor above at its top edge, and the floor above gets a hole over the stairs' top
+    (cut_hole). Give either a straight flight as the rectangle (x1,y1)-(x2,y2) (grid lines) climbing
+    toward side `up`, or a centerline `path` of [x, y] points from the bottom to the top with a
+    `width` in tiles (even widths: run the path along grid lines; odd: through tile centres).
+    floor_id is the lower storey (default: current). The stairs lead to up_floor_id, by default the
+    next storey up that is not a roof. This draws no art: place a stairs prop over the flight for the
+    look, and leave the floor above open (no floor tiles) where the flight arrives if cut_hole is off."""
+    lower = _storey_of(floor_id)
+    if up_floor_id is None:
+        above = [f for f in _floors() if f["floorIndex"] > lower["floorIndex"]]
+        nonroof = [f for f in above if not f.get("roof")]
+        if not above:
+            raise ValueError("there is no floor above; create_floor first")
+        target = nonroof[0] if nonroof else above[0]
+        up_floor_id = target["id"] if target["id"] != above[0]["id"] else None
+        target_name = target["description"]
+    else:
+        target_name = up_floor_id
+    if path is None:
+        if None in (x1, y1, x2, y2) or up is None:
+            raise ValueError("give x1, y1, x2, y2 and up, or a path and width")
+        x1, x2 = sorted((x1, x2))
+        y1, y2 = sorted((y1, y2))
+        if up in ("north", "south"):
+            width, cx = x2 - x1, (x1 + x2) / 2
+            path = [[cx, y1], [cx, y2]] if up == "north" else [[cx, y2], [cx, y1]]
+        else:
+            width, cy = y2 - y1, (y1 + y2) / 2
+            path = [[x1, cy], [x2, cy]] if up == "east" else [[x2, cy], [x1, cy]]
+    if width is None:
+        raise ValueError("a path needs a width")
+    if not 1 <= width <= 8:
+        raise ValueError("stairs are 1 to 8 tiles wide")
+    res = BRIDGE.call("add_stairs", {
+        "points": [to_world(v) for p in path for v in p], "width": width, "cutHole": cut_hole,
+        "floorid": lower["id"], "upFloor": up_floor_id})
+    res["leadsTo"] = target_name
+    res["path"] = path
+    res["width"] = width
+    return dumps(res)
+
+
+@mcp.tool(structured_output=False)
+def add_teleporter(
+    x: float, y: float,
+    link_name: str,
+    asset_id: str | None = None,
+    trigger: str | None = None,
+    entire_party: bool | None = None,
+    floor_id: str | None = None,
+) -> str:
+    """Place a teleporter: tokens using it go to the other teleporters with the same link_name, on any
+    floor or any map (ladders, trapdoors, portals, a stairwell between distant floors; several with
+    one name offer a choice). asset_id: an object with a Teleporter component (default: the library's
+    invisible markup 'Teleporter'). trigger: how it fires, e.g. 'move' (walking onto it; the default)
+    or as the component offers. entire_party moves the whole party. Place the matching teleporter(s)
+    with the same link_name on the destination floor or map (change_map there first, or floor_id)."""
+    if asset_id is None:
+        found = BRIDGE.call("list_assets", {"kind": "objects", "query": "teleporter", "limit": 50})
+        cands = [i for i in (found or {}).get("items", []) if "Teleporter" in (i.get("components") or [])]
+        cands.sort(key=lambda i: ("markup" not in (i.get("keywords") or ""), i.get("name") != "Teleporter"))
+        if not cands:
+            raise ValueError("no object with a Teleporter component in the library; pass asset_id")
+        asset_id = cands[0]["id"]
+    comp: dict[str, Any] = {"linkName": link_name}
+    if trigger is not None:
+        comp["trigger"] = trigger
+    if entire_party is not None:
+        comp["entireParty"] = entire_party
+    res = json.loads(place_objects([{"asset_id": asset_id, "x": x, "y": y, "components": {"Teleporter": comp}}],
+                                   floor_id=floor_id))
+    res["link_name"] = link_name
+    res["asset_id"] = asset_id
+    return dumps(res)
+
+
+@mcp.tool(structured_output=False)
+def build_roof(
+    tile_id: str,
+    areas: list[dict] | None = None,
+    polygons: list[list[Point]] | None = None,
+    overhang: int = 0,
+    roof_floor_id: str | None = None,
+) -> str:
+    """Cover a building with a roof: paints the footprint on the map's roof floor, which Codex shows
+    from outside and hides over creatures inside. areas: rectangles {"x1","y1","x2","y2"} (grid
+    lines, e.g. the same areas as build_floorplan), polygons: lists of [x, y] points; overhang grows
+    rectangles by that many tiles. tile_id: a floor tilesheet (shingles, thatch, slate...; make one
+    with create_asset if the library has none). The roof floor is the map's floor with roof=true
+    (new maps have one named Roof), created on top if missing. For the ceiling of a storey use
+    set_floor_properties(ceiling='yes'|'no'|'auto')."""
+    if not areas and not polygons:
+        raise ValueError("give areas or polygons")
+    if roof_floor_id is None:
+        roofs = [f for f in _floors() if f.get("roof")]
+        if roofs:
+            roof_floor_id = roofs[-1]["id"]
+        else:
+            made = json.loads(create_floor("Roof", properties={"roof": True}, on_top=True))
+            roof_floor_id = made["id"]
+    shapes = [list(p) for p in polygons or []]
+    for a in areas or []:
+        ax1, ax2 = sorted((a["x1"], a["x2"]))
+        ay1, ay2 = sorted((a["y1"], a["y2"]))
+        ax1, ay1, ax2, ay2 = ax1 - overhang, ay1 - overhang, ax2 + overhang, ay2 + overhang
+        shapes.append([[ax1, ay1], [ax2, ay1], [ax2, ay2], [ax1, ay2]])
+    for poly in shapes:
+        paint_floor(poly, tile_id, floor_id=roof_floor_id)
+    return dumps({"roof_floor_id": roof_floor_id, "painted": len(shapes)})
 
 
 @mcp.tool(structured_output=False)
@@ -1214,7 +1386,7 @@ def plan_furnishing(x1: int, y1: int, x2: int, y2: int, items: list[dict], doors
             used |= ts
             chosen.append(c)
         if count is not None and len(chosen) < count:
-            skipped.append({"item": n, "asset_id": it["asset_id"], "wanted": count, "placed": len(chosen)})
+            skipped.append({"item": n, "asset_id": it.get("asset_id", "group"), "wanted": count, "placed": len(chosen)})
         for tx, ty, w, h, rot, side in chosen:
             cx, cy = tx + w / 2, ty + h / 2
             if size and side:
@@ -1231,6 +1403,9 @@ def plan_furnishing(x1: int, y1: int, x2: int, y2: int, items: list[dict], doors
                     cx = x1 + inset + depth / 2
                 else:
                     cx = x2 - inset - depth / 2
+            if it.get("members"):
+                objects.extend(expand_members(it["members"], cx, cy, rot))
+                continue
             obj = {"asset_id": it["asset_id"], "x": round(cx, 3), "y": round(cy, 3), "rotation": rot}
             if it.get("scale") is not None:
                 obj["scale"] = it["scale"]
@@ -1261,18 +1436,65 @@ def measure_sizes(asset_ids: list[str]) -> dict[str, dict]:
         for k, v in res.items():
             if isinstance(v, dict) and "w" in v:
                 ASSET_SIZES[k] = {"w": round(v["w"], 3), "h": round(v["h"], 3),
-                                  "default_scale": round(float(v.get("defaultScale") or 1), 3)}
+                                  "default_scale": round(float(v.get("defaultScale") or 1), 3),
+                                  "cx": round(float(v.get("cx") or 0), 3), "cy": round(float(v.get("cy") or 0), 3)}
             else:
                 ASSET_SIZES[k] = v
         missing = [a for a in missing if "w" not in ASSET_SIZES.get(a, {})]
     return {a: ASSET_SIZES.get(a, {"error": "not measured"}) for a in asset_ids}
 
 
+def centre_to_pivot(objs: list[dict]) -> list[dict]:
+    """Planners place props by the centre of their art; Codex places them by their pivot, which some
+    art has at an edge (wall lamps: at the mount). Shift x, y by the measured offset, turned with the
+    prop and scaled."""
+    for o in objs:
+        sz = ASSET_SIZES.get(o["asset_id"], {})
+        cx, cy = sz.get("cx") or 0, sz.get("cy") or 0
+        if not (cx or cy):
+            continue
+        k = float(o["scale"]) / sz["default_scale"] if o.get("scale") else 1.0
+        dx, dy = _rotate(cx * k, cy * k, float(o.get("rotation") or 0))
+        o["x"], o["y"] = round(o["x"] - dx, 3), round(o["y"] - dy, 3)
+    return objs
+
+
+def _object_tiles(o: dict, shrink: float = 0.15) -> set:
+    """Tiles a placed object covers (list_map_objects item: x, y and its rendered size box, which is
+    already turned), ignoring slivers under `shrink` tiles."""
+    if o.get("x") is None or o.get("y") is None:
+        return set()
+    sz = o.get("size") or {}
+    if "w" not in sz:
+        return {(math.floor(o["x"]), math.floor(o["y"]))}
+    cx, cy = o["x"] + (sz.get("cx") or 0), o["y"] + (sz.get("cy") or 0)
+    ax1, ax2 = cx - sz["w"] / 2 + shrink, cx + sz["w"] / 2 - shrink
+    ay1, ay2 = cy - sz["h"] / 2 + shrink, cy + sz["h"] / 2 - shrink
+    if ax2 <= ax1 or ay2 <= ay1:
+        return {(math.floor(cx), math.floor(cy))}
+    return {(x, y) for x in range(math.floor(ax1), math.floor(ax2) + 1)
+            for y in range(math.floor(ay1), math.floor(ay2) + 1)}
+
+
+def back_offset(sz: dict) -> float:
+    """rotation_offset for art whose pivot sits at one edge (wall-mounted art: at its mount), so the
+    mount goes against the wall: 0 when the mount is at the north (the convention), 180 at the south,
+    90 at the east, -90 at the west."""
+    cx, cy, w, h = sz.get("cx") or 0, sz.get("cy") or 0, sz.get("w") or 1, sz.get("h") or 1
+    if abs(cy) >= abs(cx) and abs(cy) > 0.15 * h:
+        return 180 if cy > 0 else 0   # art centre north of the pivot: the mount is at the south
+    if abs(cx) > 0.15 * w:
+        return -90 if cx > 0 else 90
+    return 0
+
+
 @mcp.tool(structured_output=False)
 def measure_objects(asset_ids: list[str]) -> str:
     """Real rendered size of library objects in tiles as place_objects spawns them (the asset's
-    default_scale, rotation 0): {"w", "h", "default_scale", "footprint": whole tiles}. Size scales
-    linearly with an explicit scale. Asset names like '_2x1' are often wrong; use this instead."""
+    default_scale, rotation 0): {"w", "h", "default_scale", "cx", "cy", "footprint": whole tiles}.
+    cx, cy: where the art's centre lies relative to the pivot (non-zero for art pivoted at an edge,
+    such as wall lamps; the furnishing tools correct for it). Size scales linearly with an explicit
+    scale. Asset names like '_2x1' are often wrong; use this instead."""
     out = {}
     for k, v in measure_sizes(asset_ids).items():
         if "w" in v:
@@ -1292,7 +1514,9 @@ def furnish_room(
     floor_id: str | None = None,
 ) -> str:
     """Place props in a rectangular room (x1,y1)-(x2,y2) (grid lines, as for build_room) by rule.
-    items, placed in order, each on free tiles only: {"asset_id": str, "placement": one of
+    items, placed in order, each on free tiles only: {"asset_id": str (or "group": a furnishing group as
+      for place_group, e.g. a table with chairs or a bed with nightstands, placed and turned as one
+      piece: along a wall its back, e.g. the headboard, goes against the wall), "placement": one of
       "along_walls" (inside the walls, corners excluded; "sides": ["north",...]; "spacing": tiles between
         candidate slots), "corners" ("corners": ["nw","ne","se","sw"]), "center", "grid" (rows and
         columns "spacing" apart), "scatter" (random free tiles; needs count), "at" ("tiles": [[x,y],...]),
@@ -1313,17 +1537,366 @@ def furnish_room(
     for it in items:
         if it.get("placement") == "scatter" and it.get("count") is None:
             raise ValueError("scatter needs a count")
-    sizes = measure_sizes([it["asset_id"] for it in items])
+        if not it.get("asset_id") and not it.get("group"):
+            raise ValueError("each item needs an asset_id or a group")
+    ids = []
     for it in items:
+        ids += group_assets(it["group"]) if it.get("group") else [it["asset_id"]]
+    sizes = measure_sizes(ids)
+    for it in items:
+        if it.get("group"):
+            it["members"], it["size"] = prepare_group(it["group"], sizes)
+            continue
         sz = sizes.get(it["asset_id"], {})
         if "w" in sz:
             k = float(it["scale"]) / sz["default_scale"] if it.get("scale") else 1.0
             it["size"] = [sz["w"] * k, sz["h"] * k]
     plan = plan_furnishing(x1, y1, x2, y2, items, doors, keep_clear, seed)
+    centre_to_pivot(plan["objects"])
     if dry_run or not plan["objects"]:
         return dumps(plan)
     res = json.loads(place_objects(plan["objects"], floor_id=floor_id))
     return dumps({"placed": res.get("placed"), "skipped": plan["skipped"], "floorid": res.get("floorid")})
+
+
+# ---------------------------------------------------------------- lighting by intent
+LIGHT_STYLE_WORDS = {
+    "wall": ["sconce", "wall lamp", "torch", "candles mounted", "lamp"],
+    "ceiling": ["chandelier", "hanging", "lantern", "lamp"],
+    "floor": ["brazier", "candelabra", "candlestick", "lamp", "lantern"],
+}
+
+
+def pick_light_asset(style: str, items: list[dict]) -> dict | None:
+    """The best library light for a style: wall lights have a Wall Attachment; others must not."""
+    lights = [i for i in items if "Light" in (i.get("components") or []) and "Wield" not in (i.get("components") or [])
+              and (i.get("name") or "").strip()]
+    if style == "wall":
+        lights = [i for i in lights if "Wall Attachment" in i["components"]] or lights
+    else:
+        lights = [i for i in lights if "Wall Attachment" not in i["components"]]
+    words = LIGHT_STYLE_WORDS[style]
+
+    def rank(i):
+        name = i["name"].lower()
+        hits = [n for n, w in enumerate(words) if w in name]
+        return (hits[0] if hits else len(words), name)
+
+    lights.sort(key=rank)
+    if not lights or rank(lights[0])[0] == len(words) and style != "wall":
+        return None
+    return lights[0]
+
+
+def plan_lights(x1: int, y1: int, x2: int, y2: int, style: str, radius: float,
+                spacing: float | None = None, inset: int = 1) -> dict:
+    """Light positions for a room. Returns {"items": furnish items (wall style) or None,
+    "points": [[x, y], ...] (ceiling / floor styles), "spacing": used}."""
+    x1, x2 = sorted((int(x1), int(x2)))
+    y1, y2 = sorted((int(y1), int(y2)))
+    w, h = x2 - x1, y2 - y1
+    if style == "wall":
+        step = spacing or max(2.0, radius * 1.5)
+        items = []
+        for side in ("north", "south", "east", "west"):
+            length = w if side in ("north", "south") else h
+            n = max(1, round((length - 2) / step))
+            if length < 3:
+                continue
+            items.append({"placement": "along_walls", "sides": [side], "count": n})
+        return {"items": items, "points": None, "spacing": step}
+    step = spacing or max(2.0, radius * 1.4)
+    m = inset if style == "floor" else 0
+    iw, ih = w - 2 * m, h - 2 * m
+    if iw <= 0 or ih <= 0:
+        return {"items": None, "points": [[x1 + w / 2, y1 + h / 2]], "spacing": step}
+    nx, ny = max(1, round(iw / step)), max(1, round(ih / step))
+    if style == "floor" and nx * ny == 1 and max(w, h) > radius * 1.6 and min(w, h) >= 4:
+        nx, ny = 2, 2  # a big room with one brazier in the middle reads badly: the corners
+    pts = []
+    for j in range(ny):
+        for i in range(nx):
+            px = x1 + m + iw * (i + 0.5) / nx
+            py = y1 + m + ih * (j + 0.5) / ny
+            pts.append([math.floor(px) + 0.5, math.floor(py) + 0.5])
+    return {"items": None, "points": pts, "spacing": step}
+
+
+@mcp.tool(structured_output=False)
+def light_room(
+    x1: int, y1: int, x2: int, y2: int,
+    style: Literal["wall", "ceiling", "floor"] = "wall",
+    asset_id: str | None = None,
+    spacing: float | None = None,
+    elevation: float | None = None,
+    radius: float | None = None,
+    doors: list[dict] | None = None,
+    keep_clear: list[list[int]] | None = None,
+    rotation_offset: float | None = None,
+    scale: float | None = None,
+    dry_run: bool = False,
+    floor_id: str | None = None,
+) -> str:
+    """Light a rectangular room (x1,y1)-(x2,y2) (grid lines) by intent.
+    style: 'wall' (sconces/torches along the walls, backs to the wall, spread evenly per wall),
+    'ceiling' (hanging lights in an even grid, raised by elevation, default 3 tiles) or 'floor'
+    (braziers/candelabras one tile in from the walls: the corners of a big room, else a grid).
+    asset_id: the light prop (default: picked from the library by style; the pick is reported).
+    Spacing comes from the light's radius (its Light component) unless given; radius overrides the
+    light radius on these instances. doors/keep_clear as for furnish_room (wall lights stay off
+    doorways); props already in the room are avoided, so furnish first. rotation_offset: for wall art
+    whose mount is not drawn to the north (default: worked out from where the art's pivot is, which
+    for wall lights is the mount). dry_run returns the plan. undo_placement removes the lights."""
+    picked = None
+    if asset_id is None:
+        found = BRIDGE.call("list_assets", {"kind": "objects", "query": "light", "limit": 500})
+        picked = pick_light_asset(style, (found or {}).get("items", []))
+        if picked is None:
+            raise ValueError(f"no {style} light found in the library: pass asset_id "
+                             "(list_assets kind='objects' query='light')")
+        asset_id = picked["id"]
+    asset = BRIDGE.call("asset_get", {"kind": "object", "id": asset_id})
+    light = next((c["properties"] for c in (asset.get("components") or {}).values() if c.get("name") == "Light"), None)
+    light_radius = radius or float((light or {}).get("radius") or 4)
+    rx1, rx2 = sorted((int(x1), int(x2)))
+    ry1, ry2 = sorted((int(y1), int(y2)))
+    plan = plan_lights(rx1, ry1, rx2, ry2, style, light_radius, spacing)
+    sz = measure_sizes([asset_id]).get(asset_id, {})
+    k = float(scale) / sz["default_scale"] if scale and "w" in sz else 1.0
+    if rotation_offset is None:
+        rotation_offset = back_offset(sz) if style == "wall" and "w" in sz else 0
+    # Keep clear of props already in the room (furniture placed first).
+    found = json.loads(list_map_objects(rx1, ry1, rx2, ry2, limit=1000, floor_id=floor_id))
+    occupied = set()
+    for o in found.get("items", []):
+        occupied |= _object_tiles(o)
+    info = {"asset_id": asset_id, "asset_name": (asset.get("properties") or {}).get("description"),
+            "light_radius": light_radius, "spacing": round(plan["spacing"], 2),
+            "rotation_offset": rotation_offset, "has_light": light is not None}
+    if plan["items"] is not None:
+        items = [{**it, "asset_id": asset_id, "rotation_offset": rotation_offset,
+                  **({"scale": scale} if scale else {}),
+                  **({"size": [sz["w"] * k, sz["h"] * k]} if "w" in sz else {})} for it in plan["items"]]
+        fp = plan_furnishing(rx1, ry1, rx2, ry2, items, doors, list(occupied) + [list(t) for t in keep_clear or []])
+        objs = fp["objects"]
+        info["skipped"] = fp["skipped"]
+    else:
+        blocked = _door_tiles(rx1, ry1, rx2, ry2, doors or [], 2) if style == "floor" else set()
+        blocked |= {(int(t[0]), int(t[1])) for t in keep_clear or []}
+        if style == "floor":
+            blocked |= occupied
+        objs = []
+        m = 1 if style == "floor" else 0
+        for px, py in plan["points"]:
+            tile = (math.floor(px), math.floor(py))
+            if tile in blocked:
+                # Nearest free tile within two tiles, still inside the room.
+                ring = sorted(((tile[0] + dx, tile[1] + dy) for dx in range(-2, 3) for dy in range(-2, 3)),
+                              key=lambda t: (t[0] - tile[0]) ** 2 + (t[1] - tile[1]) ** 2)
+                tile = next((t for t in ring if t not in blocked and rx1 + m <= t[0] < rx2 - m
+                             and ry1 + m <= t[1] < ry2 - m), None)
+                if tile is None:
+                    continue
+            blocked.add(tile)
+            o = {"asset_id": asset_id, "x": tile[0] + 0.5, "y": tile[1] + 0.5, "rotation": 0}
+            if scale:
+                o["scale"] = scale
+            if style == "ceiling":
+                o["elevation"] = 3 if elevation is None else elevation
+            objs.append(o)
+    if radius:
+        for o in objs:
+            o["components"] = {"Light": {"radius": radius}}
+    if elevation is not None and style != "ceiling":
+        for o in objs:
+            o["elevation"] = elevation
+    centre_to_pivot(objs)
+    if dry_run or not objs:
+        return dumps({**info, "objects": objs})
+    res = json.loads(place_objects(objs, floor_id=floor_id))
+    return dumps({**info, "placed": len(res.get("placed") or []), "floorid": res.get("floorid"),
+                  "objects": [{k2: o[k2] for k2 in ("x", "y", "rotation") if k2 in o} for o in objs]})
+
+
+# ---------------------------------------------------------------- furnishing groups
+def _rotate(dx: float, dy: float, rot: float) -> tuple[float, float]:
+    """Rotate an offset counter-clockwise by rot degrees (y grows north)."""
+    r = math.radians(rot)
+    return dx * math.cos(r) - dy * math.sin(r), dx * math.sin(r) + dy * math.cos(r)
+
+
+def _rotated_size(w: float, h: float, rot: float) -> tuple[float, float]:
+    return (h, w) if round(rot / 90) % 2 == 1 else (w, h)
+
+
+def _seats_along(length: float, chair_w: float) -> int:
+    return max(1, int((length + 0.15) // max(chair_w, 0.75)))
+
+
+def group_members(group: dict, sizes: dict) -> list[dict]:
+    """Members of a furnishing group, offsets relative to the group's origin at rotation 0 (back of
+    the group to the north). sizes: asset_id -> [w, h] in tiles at the member's scale.
+    Presets build the members from the measured sizes:
+      table_chairs: {"table", "chair", "seats"?: {"north": n, "south": n, "east": n, "west": n}
+        (default: as many as fit on each side), "ends"?: bool (default true: chairs on the short ends)}
+      bed: {"bed", "nightstand"?, "nightstands"?: "both"|"left"|"right" (default both), "chest"?}
+      desk: {"desk", "chair"}
+    Any other group is {"members": [{"asset_id", "dx", "dy", "rotation"?, "scale"?}]}."""
+    preset = group.get("preset")
+    scale_of = {k: group.get(f"{k}_scale") for k in ("table", "chair", "bed", "nightstand", "chest", "desk")}
+
+    def m(role: str, dx: float, dy: float, rot: float) -> dict:
+        out = {"asset_id": group[role], "dx": dx, "dy": dy, "rotation": rot % 360}
+        if scale_of.get(role) is not None:
+            out["scale"] = scale_of[role]
+        return out
+
+    def size(role: str) -> tuple[float, float]:
+        s = sizes.get(group[role])
+        if not s:
+            raise ValueError(f"no size for the group's {role} ({group[role]}); measure it first")
+        return float(s[0]), float(s[1])
+
+    if preset == "table_chairs":
+        tw, th = size("table")
+        cw, ch = size("chair")
+        tuck = ch * 0.25
+        seats = group.get("seats")
+        if seats is None:
+            ends = group.get("ends", True)
+            long_x = tw >= th
+            seats = {
+                "north": _seats_along(tw, cw) if long_x or ends else 0,
+                "south": _seats_along(tw, cw) if long_x or ends else 0,
+                "east": _seats_along(th, cw) if not long_x or ends else 0,
+                "west": _seats_along(th, cw) if not long_x or ends else 0,
+            }
+        out = [m("table", 0, 0, 0)]
+        for side, n in seats.items():
+            n = int(n)
+            along = tw if side in ("north", "south") else th
+            for i in range(n):
+                t = -along / 2 + along * (i + 0.5) / n
+                if side == "north":
+                    out.append(m("chair", t, th / 2 + ch / 2 - tuck, 0))
+                elif side == "south":
+                    out.append(m("chair", t, -th / 2 - ch / 2 + tuck, 180))
+                elif side == "west":
+                    out.append(m("chair", -tw / 2 - ch / 2 + tuck, t, 90))
+                elif side == "east":
+                    out.append(m("chair", tw / 2 + ch / 2 - tuck, t, 270))
+                else:
+                    raise ValueError(f"bad seat side {side!r}")
+        return out
+    if preset == "bed":
+        bw, bh = size("bed")
+        out = [m("bed", 0, 0, 0)]
+        if group.get("nightstand"):
+            nw, nh = size("nightstand")
+            which = group.get("nightstands", "both")
+            xs = {"both": [-1, 1], "left": [-1], "right": [1]}.get(which)
+            if xs is None:
+                raise ValueError("nightstands: 'both', 'left' or 'right'")
+            for sgn in xs:
+                out.append(m("nightstand", sgn * (bw / 2 + nw / 2 + 0.05), bh / 2 - nh / 2, 0))
+        if group.get("chest"):
+            cw, chh = size("chest")
+            out.append(m("chest", 0, -bh / 2 - chh / 2 - 0.05, 0))
+        return out
+    if preset == "desk":
+        dw, dh = size("desk")
+        cw, ch = size("chair")
+        return [m("desk", 0, 0, 0), m("chair", 0, -dh / 2 - ch / 2 + ch * 0.25, 180)]
+    if preset is not None:
+        raise ValueError(f"unknown group preset {preset!r} (table_chairs, bed, desk)")
+    members = group.get("members")
+    if not members:
+        raise ValueError("a group needs a preset or members")
+    return [{"asset_id": x["asset_id"], "dx": float(x.get("dx", 0)), "dy": float(x.get("dy", 0)),
+             "rotation": float(x.get("rotation", 0)) % 360,
+             **({"scale": x["scale"]} if x.get("scale") is not None else {})} for x in members]
+
+
+def centre_group(members: list[dict]) -> tuple[list[dict], list[float]]:
+    """Shift member offsets (each member has "size": [w, h] at rotation 0) so the group's bounding box
+    is centred on its origin; returns the members and the box size [w, h] at rotation 0."""
+    x1 = y1 = math.inf
+    x2 = y2 = -math.inf
+    for mem in members:
+        w, h = _rotated_size(mem["size"][0], mem["size"][1], mem["rotation"])
+        x1, x2 = min(x1, mem["dx"] - w / 2), max(x2, mem["dx"] + w / 2)
+        y1, y2 = min(y1, mem["dy"] - h / 2), max(y2, mem["dy"] + h / 2)
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    return [{**mem, "dx": mem["dx"] - cx, "dy": mem["dy"] - cy} for mem in members], [x2 - x1, y2 - y1]
+
+
+def expand_members(members: list[dict], cx: float, cy: float, rot: float) -> list[dict]:
+    """Place a group's members around (cx, cy), the whole group turned by rot degrees."""
+    objs = []
+    for mem in members:
+        dx, dy = _rotate(mem["dx"], mem["dy"], rot)
+        obj = {"asset_id": mem["asset_id"], "x": round(cx + dx, 3), "y": round(cy + dy, 3),
+               "rotation": round((mem["rotation"] + rot) % 360, 3)}
+        if mem.get("scale") is not None:
+            obj["scale"] = mem["scale"]
+        objs.append(obj)
+    return objs
+
+
+GROUP_ROLES = ("table", "chair", "bed", "nightstand", "chest", "desk")
+
+
+def group_assets(group: dict) -> list[str]:
+    return [group[r] for r in GROUP_ROLES if group.get(r)] + [x["asset_id"] for x in group.get("members") or []]
+
+
+def _scaled(sz: dict, scale: float | None, aid: str) -> list[float]:
+    """A measured size ({w, h, default_scale}) at another scale."""
+    if "w" not in sz:
+        raise ValueError(f"could not measure {aid}: {sz}")
+    k = float(scale) / sz["default_scale"] if scale else 1.0
+    return [sz["w"] * k, sz["h"] * k]
+
+
+def prepare_group(group: dict, meas: dict | None = None) -> tuple[list[dict], list[float]]:
+    """Members of a group centred on its bounding box, and the box size. meas: measure_sizes output
+    for the group's assets (measured here when omitted)."""
+    meas = meas if meas is not None else measure_sizes(group_assets(group))
+    role_sizes = {group[r]: _scaled(meas.get(group[r], {}), group.get(f"{r}_scale"), group[r])
+                  for r in GROUP_ROLES if group.get(r)}
+    members = group_members(group, role_sizes)
+    for mem in members:
+        mem["size"] = _scaled(meas.get(mem["asset_id"], {}), mem.get("scale"), mem["asset_id"])
+    return centre_group(members)
+
+
+@mcp.tool(structured_output=False)
+def place_group(
+    x: float, y: float,
+    group: dict,
+    rotation: float = 0,
+    dry_run: bool = False,
+    floor_id: str | None = None,
+) -> str:
+    """Place a furnishing group (pieces that belong together) centred on (x, y), turned as one unit by
+    rotation degrees (counter-clockwise; at 0 the group's back is to the north).
+    group: {"preset": "table_chairs", "table": id, "chair": id, "seats"?: {"north": 2, "south": 2,
+        "east": 1, "west": 1} (default: as many as fit), "ends"?: false (no chairs at the short ends)}
+      | {"preset": "bed", "bed": id, "nightstand"?: id, "nightstands"?: "both"|"left"|"right",
+        "chest"?: id (at the foot)}
+      | {"preset": "desk", "desk": id, "chair": id}
+      | {"members": [{"asset_id", "dx", "dy", "rotation"?, "scale"?}]} (offsets in tiles).
+    Presets may add "<role>_scale" (e.g. "chair_scale": 0.5). Sizes are measured, so chairs tuck
+    under the table edge and nightstands sit beside the headboard. Art is assumed drawn with its
+    back to the north (chairs, beds with the headboard up). To put groups in a room by rule use
+    furnish_room with {"group": ...} items. undo_placement removes the group."""
+    members, box = prepare_group(group)
+    objs = centre_to_pivot(expand_members(members, x, y, rotation))
+    if dry_run:
+        return dumps({"objects": objs, "size": [round(v, 3) for v in _rotated_size(*box, rotation)]})
+    res = json.loads(place_objects(objs, floor_id=floor_id))
+    return dumps({"placed": res.get("placed"), "size": [round(v, 3) for v in _rotated_size(*box, rotation)],
+                  "floorid": res.get("floorid")})
 
 
 def plan_connection(a: dict, b: dict, w: int) -> dict:
@@ -1354,9 +1927,12 @@ def plan_connection(a: dict, b: dict, w: int) -> dict:
             floors.append((lf["x2"], cy, rt["x1"], cy + w))
             walls += [[[lf["x2"], cy], [rt["x1"], cy]], [[lf["x2"], cy + w], [rt["x1"], cy + w]]]
         return {"candidates": [{"doors": doors, "floors": floors, "walls": walls}]}
-    if ox2 > ox1 or oy2 > oy1:
+    if _overlaps((a["x1"] - 1, a["y1"] - 1, a["x2"] + 1, a["y2"] + 1), (b["x1"], b["y1"], b["x2"], b["y2"])):
         raise ValueError(f"rooms {a['key']} and {b['key']} overlap or touch without room for a "
                          f"{w}-wide door; move them apart")
+    if ox2 > ox1 or oy2 > oy1:
+        # Side by side but offset too far for a straight corridor: no L fits either; route a dogleg.
+        return {"candidates": []}
     for r in (a, b):
         if min(r["x2"] - r["x1"], r["y2"] - r["y1"]) < w + 2:
             raise ValueError(f"room {r['key']} is too small for a {w}-wide corridor door")
@@ -1382,6 +1958,135 @@ def plan_l(a: dict, b: dict, w: int) -> dict:
     return {"doors": doors, "floors": floors, "walls": walls}
 
 
+def _door_blocks(r: dict, w: int) -> list[tuple]:
+    """The w-by-w corridor squares just outside room r, one per possible doorway: (x, y, side, offset)."""
+    out = []
+    for x in range(r["x1"] + 1, r["x2"] - w):
+        out.append((x, r["y1"] - w, "south", x - r["x1"]))
+        out.append((x, r["y2"], "north", x - r["x1"]))
+    for y in range(r["y1"] + 1, r["y2"] - w):
+        out.append((r["x1"] - w, y, "west", y - r["y1"]))
+        out.append((r["x2"], y, "east", y - r["y1"]))
+    return out
+
+
+def plan_routed(a: dict, b: dict, w: int, obstacles: list[tuple], margin: int = 1) -> dict | None:
+    """Route a w-wide corridor from room a to room b around obstacles (rects (x1,y1,x2,y2): other
+    rooms and corridors), keeping `margin` tiles clear of them, with as few turns as it can (A*).
+    Returns a plan like plan_connection's, or None when no route exists."""
+    import heapq
+    blocked = [(o[0] - margin, o[1] - margin, o[2] + margin, o[3] + margin) for o in obstacles]
+    near = {k: (r["x1"] - margin, r["y1"] - margin, r["x2"] + margin, r["y2"] + margin) for k, r in (("a", a), ("b", b))}
+    allr = obstacles + [(a["x1"], a["y1"], a["x2"], a["y2"]), (b["x1"], b["y1"], b["x2"], b["y2"])]
+    bx1 = min(r[0] for r in allr) - w - 4
+    by1 = min(r[1] for r in allr) - w - 4
+    bx2 = max(r[2] for r in allr) + w + 4
+    by2 = max(r[3] for r in allr) + w + 4
+    starts = {(x, y): (side, off) for x, y, side, off in _door_blocks(a, w)}
+    goals = {(x, y): (side, off) for x, y, side, off in _door_blocks(b, w)}
+
+    def free(x, y, endpoint):
+        sq = (x, y, x + w, y + w)
+        if not (bx1 <= x and x + w <= bx2 and by1 <= y and y + w <= by2):
+            return False
+        if any(_overlaps(sq, o) for o in blocked):
+            return False
+        if _overlaps(sq, (a["x1"], a["y1"], a["x2"], a["y2"])) or _overlaps(sq, (b["x1"], b["y1"], b["x2"], b["y2"])):
+            return False
+        # Hugging a or b is only allowed at the doorway squares themselves.
+        return endpoint or not (_overlaps(sq, near["a"]) or _overlaps(sq, near["b"]))
+
+    gx = [g[0] for g in goals]
+    gy = [g[1] for g in goals]
+    if not goals or not starts:
+        return None
+
+    def h(x, y):
+        dx = max(0, min(gx) - x, x - max(gx))
+        dy = max(0, min(gy) - y, y - max(gy))
+        return dx + dy
+
+    # The first step leaves the room straight out (no turn cost for it).
+    out_dir = {"south": (0, -1), "north": (0, 1), "west": (-1, 0), "east": (1, 0)}
+    heap, best, prev = [], {}, {}
+    for (x, y), (side, _) in starts.items():
+        if free(x, y, True):
+            st = (x, y, out_dir[side])
+            best[st] = 0
+            heapq.heappush(heap, (h(x, y), 0, st))
+    end = None
+    while heap:
+        f, g, st = heapq.heappop(heap)
+        if g > best.get(st, math.inf):
+            continue
+        x, y, d = st
+        if (x, y) in goals:
+            into = {"south": (0, 1), "north": (0, -1), "west": (1, 0), "east": (-1, 0)}[goals[(x, y)][0]]
+            if d == into or (x, y) in starts:
+                end = st
+                break
+        for nd in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            if nd == (-d[0], -d[1]):
+                continue
+            nx, ny = x + nd[0], y + nd[1]
+            if not free(nx, ny, (nx, ny) in goals):
+                continue
+            ng = g + 1 + (3 if nd != d else 0)
+            ns = (nx, ny, nd)
+            if ng < best.get(ns, math.inf):
+                best[ns] = ng
+                prev[ns] = st
+                heapq.heappush(heap, (ng + h(nx, ny), ng, ns))
+    if end is None:
+        return None
+    path = [end]
+    while path[-1] in prev:
+        path.append(prev[path[-1]])
+    path.reverse()
+    cells = [(p[0], p[1]) for p in path]
+    # Floors: one rectangle per straight run.
+    floors = []
+    run = [cells[0]]
+    for c in cells[1:]:
+        if len(run) >= 2 and (c[0] - run[-1][0], c[1] - run[-1][1]) != (run[1][0] - run[0][0], run[1][1] - run[0][1]):
+            floors.append(run)
+            run = [run[-1]]
+        run.append(c)
+    floors.append(run)
+    rects = []
+    for run in floors:
+        xs = [c[0] for c in run]
+        ys = [c[1] for c in run]
+        rects.append((min(xs), min(ys), max(xs) + w, max(ys) + w))
+    tiles = {(cx + i, cy + j) for cx, cy in cells for i in range(w) for j in range(w)}
+    edges = set()
+    for (x, y) in tiles:
+        if (x, y - 1) not in tiles:
+            edges.add(((x, y), (x + 1, y)))
+        if (x, y + 1) not in tiles:
+            edges.add(((x, y + 1), (x + 1, y + 1)))
+        if (x - 1, y) not in tiles:
+            edges.add(((x, y), (x, y + 1)))
+        if (x + 1, y) not in tiles:
+            edges.add(((x + 1, y), (x + 1, y + 1)))
+    sa, ea = starts[cells[0]], goals[cells[-1]]
+
+    def door_edges(cell, side):
+        x, y = cell
+        if side == "south":   # block below the room: its top edge
+            return _unit_edges([[x, y + w], [x + w, y + w]])
+        if side == "north":
+            return _unit_edges([[x, y], [x + w, y]])
+        if side == "west":
+            return _unit_edges([[x + w, y], [x + w, y + w]])
+        return _unit_edges([[x, y], [x, y + w]])
+
+    edges -= door_edges(cells[0], sa[0])
+    edges -= door_edges(cells[-1], ea[0])
+    return {"doors": [(a["key"], sa[0], sa[1]), (b["key"], ea[0], ea[1])],
+            "floors": rects, "walls": _chain_edges(edges), "routed": True}
+
+
 def _overlaps(r1: tuple, r2: tuple) -> bool:
     return r1[0] < r2[2] and r2[0] < r1[2] and r1[1] < r2[3] and r2[1] < r1[3]
 
@@ -1401,7 +2106,9 @@ def build_dungeon(
     rooms: [{"name": str, "x1", "y1", "x2", "y2" (integers, grid lines), "floor_tile_id"?: str}].
     connections: [{"from": name, "to": name, "width"?: int}]. Rooms that overlap enough on one axis get a
     straight corridor; otherwise an L-shaped one (out of 'from' east/west, into 'to' south/north).
-    Adjacent rooms (sharing a wall line) just get a doorway. Door gaps are cut into the room walls and,
+    When neither fits or it would cross another room or corridor, the corridor is routed around
+    them (doglegs and detours, one tile clear of other rooms, fewest turns). Adjacent rooms (sharing
+    a wall line) just get a doorway. Door gaps are cut into the room walls and,
     with door_wall_id, doors are placed in them. Plan rooms with a few tiles of space between them."""
     by_name = {}
     for r in rooms:
@@ -1422,10 +2129,17 @@ def build_dungeon(
         def clashes(plan: dict) -> int:
             return sum(1 for f in plan["floors"] for o in others + corridor_rects if _overlaps(f, o))
 
-        best = min(cands, key=clashes)
-        if clashes(best):
-            warnings.append(f"corridor {c['from']} -> {c['to']} crosses another room or corridor; "
-                            "move rooms apart or reorder connections")
+        best = min(cands, key=clashes) if cands else None
+        if best is None or clashes(best):
+            width = int(c.get("width", corridor_width))
+            routed = plan_routed(a, b, width, others + corridor_rects)
+            if routed is not None:
+                best = routed
+            elif best is None:
+                raise ValueError(f"no corridor route from {c['from']} to {c['to']}; move the rooms apart")
+            else:
+                warnings.append(f"corridor {c['from']} -> {c['to']} crosses another room or corridor; "
+                                "move rooms apart or reorder connections")
         corridor_rects.extend(best["floors"])
         plans.append((c, best))
     room_doors: dict[str, list[dict]] = {k: [] for k in by_name}
