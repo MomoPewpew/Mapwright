@@ -78,6 +78,12 @@ the user.
   "fix" positions there from the picture: I once mistook that shift for a placement bug.
 - For ladders, trapdoors and portals, use `add_teleporter` with one shared link name at each end.
 
+## NPCs
+
+- `place_npcs` puts bestiary creatures on the map; bystanders go in the "Non-Combatants" party,
+  foes in "Enemies" (`list_parties` shows the game's own names). Check the returned positions: a
+  taken tile moves the token. In the user's real game, never delete tokens you didn't place.
+
 ## Floors and textures
 
 - For tilesheets made from big seamless textures, set `oneLargeTile=true` (otherwise Codex

@@ -57,6 +57,7 @@ on both sides).
 | Zones | `list_zone_types`, `add_zone`, `list_zones`, `remove_zone`, `check_tiles` (difficult terrain, water, concealment...) |
 | Terrain | `set_elevation`, `sample_altitude`, `fill_terrain` |
 | Props | `furnish_room` (props or furnishing groups by rule: along walls, corners, centre, grid, scatter; doorways kept clear), `place_group` (a table with chairs, a bed with nightstands and a chest, a desk with its chair, or your own group, turned as one piece), `place_objects` (with per-instance `elevation` and component settings), `measure_objects`, `list_map_objects`, `update_objects`, `delete_objects` (by id, area or name), `undo_placement` |
+| NPCs | `place_npcs` (bestiary creatures as tokens, into a party such as Non-Combatants, optionally renamed), `list_bestiary`, `list_parties`, `list_tokens`, `delete_tokens` |
 | Asset library | `get_asset`, `update_asset`, `duplicate_asset`, `create_asset` (from an image), `delete_asset`, `list_object_folders`, `create_object_folder` |
 | Seeing | `screenshot`, `frame_view` |
 | Other | `undo`, `redo`, `run_lua` (escape hatch), `lua_docs` |
@@ -148,6 +149,9 @@ walls on the grid. (Codex itself puts tile centres on integers; the server conve
   shifted (about 0.45 tiles north in the lab), and the upper storey's walls draw over it. Judge
   positions there from `list_map_objects` or from a render of the upper floor, not from the
   lower floor's picture.
+- NPC tokens come from the bestiary with `game.SpawnBestiaryOnMap`; setting `token.partyId` puts
+  one in a party (Codex then reports `ownerId = "PARTY"`). Parties are `dmhub.GetTable("parties")`.
+  A spawn on a taken tile goes to the nearest free one.
 - Top-down stairs art doesn't show reliably which end is the top, so `add_stairs` takes `art_up`
   (the art's climbing direction at rotation 0). Stairs props with their own Stairway component get
   it disabled, so only the markup stairs move tokens.
@@ -169,6 +173,7 @@ walls on the grid. (Codex itself puts tile centres on integers; the server conve
 - [x] Smarter corridors: doglegs and routing around rooms when neither L shape is free.
 - [x] Stairs art: `add_stairs(art_asset_id=...)` fits a stairs prop over the flight.
 - [x] A fractional wall gap for wall-side props (`wall_gap` in `furnish_room`).
+- [x] NPC tokens from the bestiary, placed into parties (`place_npcs`).
 
 ## Debugging
 

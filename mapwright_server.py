@@ -381,6 +381,9 @@ Workflow:
    light colours. Storeys: create_floor (goes under the roof floor),
    add_stairs between storeys, add_teleporter for ladders and portals (any
    floor or map), build_roof over a building, set_floor_properties.
+   NPCs: place_npcs puts bestiary creatures on the map as tokens (e.g.
+   "Civilian" into the "Non-Combatants" party); list_bestiary, list_parties,
+   list_tokens, delete_tokens.
 6. Asset library: get_asset / update_asset / duplicate_asset / create_asset
    (from an image file) / delete_asset for objects, walls and tilesheets.
    Prefer duplicate_asset over editing shared assets in place.
@@ -1072,6 +1075,79 @@ def set_lighting(
         "undergroundIllumination": underground_illumination,
         "indoorColor": indoor_color, "outdoorColor": outdoor_color,
     }))
+
+
+# ---------------------------------------------------------------- NPC tokens
+def _tokens_from_world(tokens: list) -> list:
+    for t in tokens or []:
+        if isinstance(t, dict):
+            t["x"], t["y"] = from_world(t.get("x")), from_world(t.get("y"))
+    return tokens
+
+
+@mcp.tool(structured_output=False)
+def list_bestiary(query: str | None = None, limit: int = 40) -> str:
+    """Search the game's bestiary (the creatures NPC tokens are made from: 'Civilian', 'Guard',
+    monsters...) by name. Returns ids and names for place_npcs."""
+    return dumps(BRIDGE.call("list_bestiary", {"query": query, "limit": limit}))
+
+
+@mcp.tool(structured_output=False)
+def list_parties() -> str:
+    """The game's parties (e.g. Players, Allies, Enemies, Non-Combatants) with ids and member counts.
+    NPCs placed into a party are controlled and grouped with it."""
+    return dumps(BRIDGE.call("list_parties"))
+
+
+@mcp.tool(structured_output=False)
+def place_npcs(
+    npcs: list[dict],
+    party: str | None = None,
+    floor_id: str | None = None,
+    map_id: str | None = None,
+) -> str:
+    """Put NPC tokens on the map from the bestiary. npcs: [{"monster": bestiary id or name (e.g.
+    "Civilian"), "x": float, "y": float (a tile centre such as 4.5, -0.5), "party"?: party name or id,
+    "name"?: token name}]. party: the default party for all of them, by name or id (e.g.
+    "Non-Combatants" for bystanders, "Enemies" for foes; see list_parties); without one a token is
+    Director-controlled. Each NPC is its own initiative group. floor_id: the floor (default: current);
+    map_id: another map (default: current). A taken tile (another token, even one deleted a moment
+    ago) makes Codex use the nearest free one, and a token on stairs stands raised, so check the
+    returned positions. Remove them with delete_tokens."""
+    st = BRIDGE.call("get_state") or {}
+    floor_index = None
+    if floor_id:
+        allf = ((st.get("currentMap") or {}).get("floors")) or []
+        f = next((f for f in allf if f["id"] == floor_id), None)
+        if f is None:
+            raise ValueError(f"no floor {floor_id} on the current map")
+        floor_index = f["floorIndex"]
+    spawns = []
+    for n in npcs:
+        monster = n.get("monster") or n.get("monster_id") or n.get("asset_id")
+        if not monster:
+            raise ValueError("each npc needs a monster (bestiary id or name)")
+        spawns.append({"monster": monster, "x": to_world(n["x"]), "y": to_world(n["y"]),
+                       "party": n.get("party", party), "name": n.get("name")})
+    res = BRIDGE.call("spawn_tokens", {"spawns": spawns, "floor": floor_index, "mapid": map_id}, timeout=60)
+    _tokens_from_world(res.get("tokens"))
+    return dumps(res)
+
+
+@mcp.tool(structured_output=False)
+def list_tokens(query: str | None = None, map_id: str | None = None) -> str:
+    """Tokens on a map (default: current): id, name, position (tile centre), floor index, party.
+    query filters by name or party name."""
+    res = BRIDGE.call("list_tokens", {"query": query, "mapid": map_id})
+    _tokens_from_world(res.get("tokens"))
+    return dumps(res)
+
+
+@mcp.tool(structured_output=False)
+def delete_tokens(ids: list[str]) -> str:
+    """Delete tokens (characters) by id, e.g. NPCs from place_npcs. Never delete player characters
+    without the user's say-so."""
+    return dumps(BRIDGE.call("delete_tokens", {"ids": ids}))
 
 
 # ---------------------------------------------------------------- zones

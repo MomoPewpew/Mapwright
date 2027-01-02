@@ -11,7 +11,7 @@ local mod = dmhub.GetModLoading()
 --------------------------------------------------------------------------------
 
 local BRIDGE_URL = "http://127.0.0.1:47800"
-local VERSION = "0.6.0"
+local VERSION = "0.7.0"
 
 local function Log(msg)
 	print("[Mapwright] " .. tostring(msg))
@@ -1074,6 +1074,138 @@ Handlers.add_stairs = function(args, reply)
 	})
 	reply(true, { floorid = f.floorid, stairsid = id,
 		leadsTo = args.upFloor or (above and above.floorid), leadsToName = above and above.description })
+end
+
+-- ------------------------------------------------------------------ NPC tokens
+local function MonsterName(m)
+	return SafeGet(function() return m.description end) or SafeGet(function() return m.name end)
+end
+
+local function ResolveMonster(key)
+	if assets.monsters[key] ~= nil then return key end
+	local want = string.lower(tostring(key))
+	local exact, partial = {}, {}
+	for id, m in pairs(assets.monsters) do
+		local nm = string.lower(tostring(MonsterName(m) or ""))
+		if nm == want then exact[#exact + 1] = id
+		elseif string.find(nm, want, 1, true) then partial[#partial + 1] = id end
+	end
+	if #exact >= 1 then return exact[1] end
+	if #partial == 1 then return partial[1] end
+	if #partial == 0 then error("no bestiary entry named " .. tostring(key)) end
+	local names = {}
+	for i = 1, math.min(#partial, 8) do names[#names + 1] = tostring(MonsterName(assets.monsters[partial[i]])) end
+	error("bestiary name " .. tostring(key) .. " is ambiguous: " .. table.concat(names, ", "))
+end
+
+local function Parties()
+	local ok, t = pcall(function() return dmhub.GetTable("parties") end)
+	return (ok and t) or {}
+end
+
+local function ResolveParty(key)
+	if key == nil then return nil end
+	local parties = Parties()
+	if parties[key] ~= nil then return key end
+	local want = string.lower(tostring(key))
+	for id, p in pairs(parties) do
+		if string.lower(tostring(SafeGet(function() return p.name end))) == want then return id end
+	end
+	error("no party named " .. tostring(key))
+end
+
+Handlers.list_bestiary = function(args, reply)
+	local out, total = {}, 0
+	for id, m in pairs(assets.monsters) do
+		local nm = MonsterName(m)
+		if nm and Matches(nm, args.query) then
+			total = total + 1
+			if #out < (args.limit or 40) then out[#out + 1] = { id = id, name = nm } end
+		end
+	end
+	table.sort(out, function(a, b) return tostring(a.name) < tostring(b.name) end)
+	reply(true, { total = total, items = out })
+end
+
+Handlers.list_parties = function(args, reply)
+	local out = {}
+	for id, p in pairs(Parties()) do
+		out[#out + 1] = { id = id, name = SafeGet(function() return p.name end),
+			members = #(SafeGet(function() return dmhub.GetCharacterIdsInParty(id) end) or {}) }
+	end
+	table.sort(out, function(a, b) return tostring(a.name) < tostring(b.name) end)
+	reply(true, out)
+end
+
+local function TokenInfo(tok)
+	local loc = SafeGet(function() return tok.loc end)
+	local partyId = SafeGet(function() return tok.partyId end)
+	local party = partyId and Parties()[partyId]
+	return {
+		id = SafeGet(function() return tok.charid end) or SafeGet(function() return tok.id end),
+		name = SafeGet(function() return tok.name end),
+		x = loc and loc.x, y = loc and loc.y, floor = loc and SafeGet(function() return loc.floor end),
+		partyId = partyId, party = party and SafeGet(function() return party.name end),
+		ownerId = SafeGet(function() return tok.ownerId end),
+	}
+end
+
+-- args.spawns: {{monster, x, y (world), party?, name?}}, args.floor (index), args.mapid
+Handlers.spawn_tokens = function(args, reply)
+	local mapid = args.mapid or game.currentMapId
+	local floor = args.floor or game.currentFloorIndex
+	local made = {}
+	for i, sp in ipairs(args.spawns or {}) do
+		local monster = ResolveMonster(sp.monster)
+		local party = ResolveParty(sp.party)
+		local ids = game.SpawnBestiaryOnMap({ monster }, mapid, sp.x, sp.y, floor) or {}
+		for _, cid in ipairs(ids) do made[#made + 1] = { id = cid, party = party, name = sp.name, index = i } end
+	end
+	local tries = 0
+	dmhub.ScheduleWhen(function()
+		tries = tries + 1
+		for _, m in ipairs(made) do
+			if dmhub.GetCharacterById(m.id) == nil then return tries > 300 end
+		end
+		return true
+	end, function()
+		for _, m in ipairs(made) do
+			local tok = dmhub.GetCharacterById(m.id)
+			if tok ~= nil then
+				if m.party then tok.partyId = m.party end
+				if m.name then
+					pcall(function() tok:ModifyProperties { description = "Rename", execute = function() tok.name = m.name end } end)
+					if tok.name ~= m.name then pcall(function() tok.name = m.name end) end
+				end
+			end
+		end
+		dmhub.Schedule(0.5, function()
+			local out = {}
+			for _, m in ipairs(made) do
+				local tok = dmhub.GetCharacterById(m.id)
+				out[#out + 1] = tok and TokenInfo(tok) or { id = m.id, error = "token did not appear" }
+			end
+			reply(true, { mapid = mapid, floor = floor, tokens = out })
+		end)
+	end)
+end
+
+Handlers.list_tokens = function(args, reply)
+	local mapid = args.mapid or game.currentMapId
+	local out = {}
+	for _, t in ipairs(dmhub.GetMapTokens(mapid) or {}) do
+		local tok = dmhub.GetCharacterById(t.charid)
+		local info = tok and TokenInfo(tok) or { id = t.charid }
+		info.x, info.y, info.floor = t.x, t.y, t.floor
+		info.playerControlled = t.playerControlled
+		if Matches(tostring(info.name or "") .. " " .. tostring(info.party or ""), args.query) then out[#out + 1] = info end
+	end
+	reply(true, { mapid = mapid, tokens = out })
+end
+
+Handlers.delete_tokens = function(args, reply)
+	game.DeleteCharacters(args.ids or {})
+	reply(true, { deleted = args.ids })
 end
 
 Handlers.remove_zone = function(args, reply)
