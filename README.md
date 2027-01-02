@@ -1,6 +1,6 @@
 # Mapwright
 
-An [MCP](https://modelcontextprotocol.io) server that lets an AI agent (e.g. Claude) **build maps in
+An [MCP](https://modelcontextprotocol.io) server that lets an LLM agent (e.g. Claude) **build maps in
 Draw Steel Codex**: drawing floors, walls and doors, shaping elevation, placing props, and taking
 screenshots so it can check its own work.
 
